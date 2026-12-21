@@ -2464,9 +2464,53 @@ backward becomes forward).
 .Xc
 Select the current line.
 .It Xo
+.Ic select\-line\-unicode
+.Xc
+Like
+.Ic select\-line ,
+but also select the rows above and below which continue a paragraph that a
+program wrapped at its render width; copying joins them into one line.
+.It Xo
 .Ic select\-word
 .Xc
 Select the current word.
+.It Xo
+.Ic select\-word\-unicode
+.Xc
+Select the contiguous run at the cursor using Unicode general categories.
+Cells containing only letters, marks, numbers and connector punctuation form
+word runs; other non-whitespace cells form non-word runs.
+A cell containing Unicode whitespace clears the selection instead of selecting
+a neighbouring run.
+The
+.Ql +
+or
+.Ql \-
+sign which a wrapped diff line repeats below a blank gutter counts as
+whitespace.
+Classification follows the Unicode database provided by the linked
+utf8proc library.
+Unlike
+.Ic select\-word ,
+this command does not use the
+.Em word\-separators
+option.
+.It Xo
+.Ic select\-token\-unicode
+.Xc
+Select the contiguous non-whitespace run at the cursor using the same Unicode
+whitespace definition as
+.Ic select\-word\-unicode .
+A cell containing Unicode whitespace clears the selection.
+.It Xo
+.Ic select\-uri\-unicode
+.Xc
+Select a URI or path at the cursor, including indented hard-line
+continuations when each continuation is a single URI-safe token.  Balanced
+surrounding punctuation is omitted and hard-line separators and continuation
+indentation are removed when the selection is copied.  If the text is not a
+URI or path candidate, this command has the same behaviour as
+.Ic select\-word\-unicode .
 .It Xo
 .Ic selection\-mode
 .Op Ic char | word | line
@@ -2574,6 +2618,55 @@ The
 flag suppresses setting the terminal clipboard when copying, while the
 .Fl P
 flag suppresses adding a paste buffer with the text.
+.Pp
+When a selection which is not a rectangle is copied, the rows of a paragraph
+that a program wrapped at its render width are joined into one line: the line
+break and the indentation of the continuation are left out and a space is put
+back where the wrap took one (none after a hyphen or slash which follows a
+letter or digit, nor between two wide characters unless the second would have
+fitted on the row above; a curly quote next to a wide character counts as
+wide), leaving out spaces a line was padded with past the pane width.
+A row continues the paragraph when it is indented to the paragraph's text (or
+to text which follows two spaces on the row above, as in a table cell), does
+not start a list item, and its first word did not fit on the row above (in
+text from Codex a run of wide characters after a space counts as one word).
+The render width is that of the widest line nearby, not counting a short word
+drawn after padding far past the pane width, nor lines above a rule which
+starts in the first column (the border of a prompt box).
+In text from Claude Code a row after one which a word filled exactly holds a
+column less, as the program carries the space over.
+A diff, a numbered listing and the output of a command below a U+23BF mark
+(also cut short, unless it reports an error) are cut inside words at their own
+width; their rows are joined where the row above fills that width, stops one
+column short at the space the cut fell after and the next row does not start
+with a space, or stops in the spaces of a tab and the next row goes on at the
+tab stop.
+A part of a line of command output which took a wide character over the edge
+is a column wider than a row and was wrapped at its last space (its rows are
+joined with that space) or, without one, before the wide character; the row
+ending in the wide character goes on as it is.
+A line of command output with tabs, which the program cut counting a tab as
+nothing, may also have been wrapped at words after the tabs were expanded.
+Numbered lines of command output stay apart also when the first was cut onto
+several rows.
+Command output is taken to be as wide as the pane less five columns, and a
+diff below the mark as wide as the pane less seven, unless a line nearby is
+wider than the pane or the first row of a message nearby wrapped although its
+next word would have fitted (it was drawn before the pane was widened); then
+the width is that of the widest row (for command output also of text nearby
+less five columns; a command shown below the mark
+.Pq Ql $ ls
+does not count).
+Command output is a column wider than its widest row when command output
+nearby was cut inside a word that wide.
+Other tool output (below a U+2514 or U+23BF mark), such as text the program
+writes itself, is joined like a paragraph, except lines which are numbered
+(also with file names, as from grep over several files) unless the number goes
+down, lines which start alike, tables and trees; the notice that the working
+directory was reset is joined wherever it was cut, and a line ending in a shell
+here-document operator is never joined.
+A wide character which did not fit at the end of a row that tmux wrapped
+leaves no gap.
 .Pp
 The next and previous word keys skip over whitespace and treat consecutive
 runs of either word separators or other letters as words.
@@ -4943,7 +5036,9 @@ option, the
 .Ic extended\-keys\-format
 option and the
 .Ic pane_key_mode
-variable.
+and
+.Ic pane_program_key_mode
+variables.
 .It Xo Ic extended\-keys\-format
 .Op Ic csi\-u | xterm
 .Xc
@@ -7462,6 +7557,7 @@ The following variables are available, where appropriate:
 .It Li "pane_pipe" Ta "" Ta "1 if pane is being piped"
 .It Li "pane_pipe_pid" Ta "" Ta "PID of pipe process, if any"
 .It Li "pane_private_modes" Ta "" Ta "List of enabled DECSET private modes"
+.It Li "pane_program_key_mode" Ta "" Ta "Extended key reporting mode of the program in this pane, also in a mode"
 .It Li "pane_pb_state" Ta "" Ta "Pane progress bar state, one of hidden, normal, error, indeterminate, paused (can be set by application)"
 .It Li "pane_pb_progress" Ta "" Ta "Pane progress bar progress percentage (can be set by application)"
 .It Li "pane_right" Ta "" Ta "Right of pane"

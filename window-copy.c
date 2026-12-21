@@ -26,7 +26,12 @@
 
 #include "tmux.h"
 
+#ifndef HAVE_UTF8PROC
+#error "Unicode copy-mode selection patch requires utf8proc"
+#endif
+
 struct window_copy_mode_data;
+struct window_copy_cmd_state;
 
 static const char *window_copy_key_table(struct window_mode_entry *);
 static void	window_copy_command(struct window_mode_entry *, struct client *,
@@ -130,9 +135,45 @@ static void	window_copy_copy_selection(struct window_mode_entry *,
 static void	window_copy_append_selection(struct window_mode_entry *);
 static void	window_copy_clear_selection(struct window_mode_entry *);
 static void	window_copy_copy_line(struct window_mode_entry *, char **,
-		    size_t *, u_int, u_int, u_int);
+		    size_t *, u_int, u_int, u_int, int);
 static int	window_copy_in_set(struct window_mode_entry *, u_int, u_int,
 		    const char *);
+enum window_copy_unicode_class {
+	WINDOW_COPY_UNICODE_SPACE,
+	WINDOW_COPY_UNICODE_WORD,
+	WINDOW_COPY_UNICODE_OTHER
+};
+static int	window_copy_unicode_is_wrapped(struct grid *, u_int);
+static u_int	window_copy_unicode_line_length(struct grid *, u_int);
+static void	window_copy_unicode_normalize(struct grid *, u_int *, u_int);
+static enum window_copy_unicode_class window_copy_unicode_classify(
+		    struct window_mode_entry *, u_int, u_int);
+static int	window_copy_unicode_previous(struct grid *, u_int *, u_int *);
+static int	window_copy_unicode_next(struct grid *, u_int *, u_int *);
+static int	window_copy_unicode_uri_token(struct window_mode_entry *, u_int,
+		    u_int, u_int *, u_int *, int *);
+static int	window_copy_unicode_uri_cell(struct window_mode_entry *, u_int,
+		    u_int);
+static u_int	window_copy_unicode_render_width(struct window_mode_entry *,
+		    u_int);
+static int	window_copy_unicode_uri_link(struct window_mode_entry *, u_int,
+		    int *);
+static int	window_copy_unicode_prose_link(struct window_mode_entry *,
+		    u_int, u_int *, int *);
+static u_int	window_copy_unicode_indent(struct window_mode_entry *, u_int);
+static u_int	window_copy_unicode_word_width(struct window_mode_entry *, u_int,
+		    u_int, int, u_int);
+static int	window_copy_unicode_heredoc(struct grid *, u_int, u_int);
+static int	window_copy_unicode_stdout(struct window_mode_entry *, u_int);
+static int	window_copy_unicode_uri_char(struct grid *, u_int, u_int,
+		    int *);
+static void	window_copy_unicode_join_uri(char *, size_t *);
+static int	window_copy_unicode_diff_sign(struct window_mode_entry *, u_int,
+		    u_int);
+static int	window_copy_unicode_diff_gutter(struct window_mode_entry *,
+		    u_int, u_int *);
+static enum window_copy_cmd_action window_copy_cmd_select_uri_unicode(
+		    struct window_copy_cmd_state *, int);
 static u_int	window_copy_find_length(struct window_mode_entry *, u_int);
 static u_int	window_copy_cursor_limit(struct window_mode_entry *, u_int,
 		    int);
@@ -298,6 +339,8 @@ struct window_copy_mode_data {
 		LINE_SEL_RIGHT_LEFT,
 	} lineflag;			/* line selection mode */
 	int		 rectflag;	/* in rectangle copy mode? */
+	int		 selection_uses_cellused;
+	int		 selection_uses_uri;
 	int		 scroll_exit;	/* exit on scroll to end? */
 	int		 hide_position;	/* hide position marker */
 	int		 line_numbers;	/* 0 off, 1 from option, 2 default */
@@ -2574,6 +2617,59 @@ window_copy_cmd_select_line(struct window_copy_cmd_state *cs)
 	return (WINDOW_COPY_CMD_REDRAW);
 }
 
+/*
+ * Select the line at the cursor like select-line, extended over rows that
+ * continue a paragraph a program wrapped at the render width, so the whole
+ * paragraph is selected and a copy joins it back into one line.
+ */
+static enum window_copy_cmd_action
+window_copy_cmd_select_line_unicode(struct window_copy_cmd_state *cs)
+{
+	struct window_mode_entry	*wme = cs->wme;
+	struct window_copy_mode_data	*data = wme->data;
+	u_int				 y, ci, n, dx, dy;
+	int				 space;
+
+	/*
+	 * Go up to the paragraph's first row before selecting: moving the
+	 * cursor would otherwise drag a selection left by an earlier click.
+	 */
+	dx = data->cx;
+	dy = screen_hsize(data->backing) + data->cy - data->oy;
+	window_copy_clear_selection(wme);
+	window_copy_cursor_start_of_line(wme);
+	for (n = 0; n < 256; n++) {
+		y = screen_hsize(data->backing) + data->cy - data->oy;
+		if (y == 0 ||
+		    !window_copy_unicode_prose_link(wme, y - 1, &ci, &space))
+			break;
+		window_copy_cursor_up(wme, 0);
+		window_copy_cursor_start_of_line(wme);
+	}
+
+	data->lineflag = LINE_SEL_LEFT_RIGHT;
+	data->rectflag = 0;
+	data->selflag = SEL_LINE;
+	data->dx = dx;
+	data->dy = dy;
+	data->selrx = data->cx;
+	data->selry = screen_hsize(data->backing) + data->cy - data->oy;
+	data->endselry = data->selry;
+	window_copy_start_selection(wme);
+	window_copy_cursor_end_of_line(wme);
+	for (n = 0; n < 256; n++) {
+		y = screen_hsize(data->backing) + data->cy - data->oy;
+		if (!window_copy_unicode_prose_link(wme, y, &ci, &space))
+			break;
+		window_copy_cursor_down(wme, 0);
+		window_copy_cursor_end_of_line(wme);
+	}
+	data->endselry = screen_hsize(data->backing) + data->cy - data->oy;
+	data->endselrx = window_copy_find_length(wme, data->endselry);
+
+	return (WINDOW_COPY_CMD_REDRAW);
+}
+
 static enum window_copy_cmd_action
 window_copy_cmd_select_word(struct window_copy_cmd_state *cs)
 {
@@ -2620,6 +2716,336 @@ window_copy_cmd_select_word(struct window_copy_cmd_state *cs)
 	} else if (data->dx > data->endselrx)
 		data->dx = data->endselrx;
 
+	return (WINDOW_COPY_CMD_REDRAW);
+}
+
+/*
+ * Select a word or non-whitespace token by Unicode general category rather
+ * than by looking for a character in the literal word-separators option.
+ *
+ * The literal-set model cannot describe the complement of all Unicode word
+ * characters and cannot match a grid cell containing more than one codepoint
+ * (for example an emoji plus a variation selector).  This command classifies
+ * the complete grid cell instead:
+ *
+ *   SPACE = any codepoint is Unicode whitespace;
+ *   WORD  = every codepoint is Letter, Mark, Number or Connector_Punctuation;
+ *   OTHER = the remaining punctuation, symbols, controls or invalid cells.
+ *
+ * WORD and OTHER each form a contiguous run, like the two runs used by the
+ * existing select-word command.  SPACE deliberately clears the selection and
+ * does not search for a neighbouring run.  This makes a mouse click on blank
+ * screen space a true no-op and lets the caller distinguish the absence of a
+ * selection before copying.  Scanning crosses only GRID_LINE_WRAPPED soft
+ * wraps, never a hard logical-line boundary.
+ */
+static enum window_copy_cmd_action
+window_copy_cmd_select_unicode(struct window_copy_cmd_state *cs, int token)
+{
+	struct window_mode_entry	*wme = cs->wme;
+	struct window_copy_mode_data	*data = wme->data;
+	struct screen			*back_s = data->backing;
+	struct grid			*gd = back_s->grid;
+	enum window_copy_unicode_class	 class, nextclass;
+	u_int				 px, py, sx, sy, ex, ey;
+	u_int				 nx, ny, hsize, oldy, oy, mx, my;
+
+	hsize = screen_hsize(back_s);
+	px = data->cx;
+	py = hsize + data->cy - data->oy;
+	/*
+	 * window_copy_move_mouse() clamps the cursor to the last text cell in
+	 * vi mode.  Recover the un-clamped mouse column so clicking beyond the
+	 * line length is still classified as SPACE rather than as adjacent text.
+	 */
+	if (cs->m != NULL && cs->m->valid &&
+	    cmd_mouse_at(wme->wp, cs->m, &mx, &my, 0) == 0) {
+		px = window_copy_cursor_unoffset(wme, mx,
+		    screen_size_x(&data->screen));
+		py = hsize + my - data->oy;
+	}
+	window_copy_unicode_normalize(gd, &px, py);
+
+	data->rectflag = 0;
+	window_copy_clear_selection(wme);
+	data->lineflag = LINE_SEL_NONE;
+	data->selflag = SEL_CHAR;
+	class = window_copy_unicode_classify(wme, px, py);
+	if (class == WINDOW_COPY_UNICODE_SPACE)
+		return (WINDOW_COPY_CMD_REDRAW);
+	if (px != data->cx)
+		window_copy_update_cursor(wme, px, data->cy);
+
+	/* Find the first cell in the same-class run. */
+	sx = px;
+	sy = py;
+	for (;;) {
+		nx = sx;
+		ny = sy;
+		if (!window_copy_unicode_previous(gd, &nx, &ny))
+			break;
+		nextclass = window_copy_unicode_classify(wme, nx, ny);
+		if (token ? nextclass == WINDOW_COPY_UNICODE_SPACE :
+		    nextclass != class)
+			break;
+		sx = nx;
+		sy = ny;
+	}
+
+	/*
+	 * Find the exclusive position after the same-class run.  On a hard line
+	 * end window_copy_unicode_next leaves ex at the scan length; on a soft
+	 * wrap the exclusive endpoint may be column zero of the following row.
+	 */
+	ex = px;
+	ey = py;
+	for (;;) {
+		nx = ex;
+		ny = ey;
+		if (!window_copy_unicode_next(gd, &nx, &ny)) {
+			ex = nx;
+			ey = ny;
+			break;
+		}
+		nextclass = window_copy_unicode_classify(wme, nx, ny);
+		if (token ? nextclass == WINDOW_COPY_UNICODE_SPACE :
+		    nextclass != class) {
+			ex = nx;
+			ey = ny;
+			break;
+		}
+		ex = nx;
+		ey = ny;
+	}
+
+	/* Emacs drops the bottom-right endpoint; vi keeps it. */
+	if (data->modekeys == MODEKEY_VI) {
+		nx = ex;
+		ny = ey;
+		if (window_copy_unicode_previous(gd, &nx, &ny)) {
+			ex = nx;
+			ey = ny;
+		}
+	}
+
+	/* Move to the beginning, start a character selection, then move to the
+	 * exclusive end.  The acquire helpers preserve wrapped off-screen runs. */
+	oldy = data->cy;
+	window_copy_acquire_cursor_up(wme, hsize, data->oy, oldy, sx, sy);
+	data->selrx = data->cx;
+	data->selry = screen_hsize(data->backing) + data->cy - data->oy;
+	data->endselry = data->selry;
+	window_copy_start_selection(wme);
+
+	hsize = screen_hsize(back_s);
+	oy = data->oy;
+	oldy = data->cy;
+	window_copy_acquire_cursor_down(wme, hsize, screen_size_y(back_s), oy,
+	    oldy, ex, ey, 1);
+	data->endselrx = data->cx;
+	data->endselry = screen_hsize(data->backing) + data->cy - data->oy;
+	data->cursordrag = CURSORDRAG_NONE;
+	data->selection_uses_cellused = 1;
+
+	return (WINDOW_COPY_CMD_REDRAW);
+}
+
+static enum window_copy_cmd_action
+window_copy_cmd_select_word_unicode(struct window_copy_cmd_state *cs)
+{
+	return (window_copy_cmd_select_unicode(cs, 0));
+}
+
+static enum window_copy_cmd_action
+window_copy_cmd_select_token_unicode(struct window_copy_cmd_state *cs)
+{
+	return (window_copy_cmd_select_uri_unicode(cs, 1));
+}
+
+static enum window_copy_cmd_action
+window_copy_cmd_select_uri(struct window_copy_cmd_state *cs)
+{
+	return (window_copy_cmd_select_uri_unicode(cs, 0));
+}
+
+/*
+ * Select a URI or path which is split over indented hard lines.  A candidate
+ * is the contiguous URI-safe run around the cursor, so a citation wrapper
+ * such as path="/home/.../file" does not make the whole surrounding token
+ * invalid.  The candidate must contain a slash (or URI scheme marker), and
+ * every continuation row must still be an indented URI-safe run.  If these
+ * conditions are not met, retain the ordinary Unicode word behaviour.
+ */
+static enum window_copy_cmd_action
+window_copy_cmd_select_uri_unicode(struct window_copy_cmd_state *cs, int token)
+{
+	struct window_mode_entry	*wme = cs->wme;
+	struct window_copy_mode_data	*data = wme->data;
+	struct screen			*back_s = data->backing;
+	struct grid			*gd = back_s->grid;
+	u_int				 px, py, sx, sy, ex, ey;
+	u_int				 csx, cex, fsx, fex, lsx, lex;
+	u_int				 hsize, oldy, oy, mx, my, last, ty, tx, tn, x;
+	u_int				 nx, ny;
+	int				 indent, marker = 0, c, tail;
+	int				 first, lastchar;
+
+	hsize = screen_hsize(back_s);
+	px = data->cx;
+	py = hsize + data->cy - data->oy;
+	if (cs->m != NULL && cs->m->valid &&
+	    cmd_mouse_at(wme->wp, cs->m, &mx, &my, 0) == 0) {
+		px = window_copy_cursor_unoffset(wme, mx,
+		    screen_size_x(&data->screen));
+		py = hsize + my - data->oy;
+	}
+	window_copy_unicode_normalize(gd, &px, py);
+
+	/* A click on whitespace is not a URI candidate. */
+	if (window_copy_unicode_classify(wme, px, py) ==
+	    WINDOW_COPY_UNICODE_SPACE ||
+	    !window_copy_unicode_uri_token(wme, py, px, &csx, &cex, &indent))
+		return (window_copy_cmd_select_unicode(cs, token));
+	/* A leading ordinary word is a prose prefix, even if a later URI on the
+	 * same hard row can itself join to continuation rows. */
+	marker = 0;
+	for (x = csx; x < cex; x++) {
+		if (window_copy_unicode_uri_char(gd, x, py, &c) &&
+		    (c == '/' || c == ':')) {
+			marker = 1;
+			break;
+		}
+	}
+	if (!marker && csx == 0 &&
+	    (py == 0 || !window_copy_unicode_is_wrapped(gd, py - 1)))
+		return (window_copy_cmd_select_unicode(cs, token));
+
+	/*
+	 * Expand over row boundaries in either direction.  The clicked run must
+	 * open its row to continue upward and close it to continue downward.  A
+	 * row passed through must hold that run only: going up, a row with text
+	 * before its last run is the head; going down, a row with text after its
+	 * first run is the tail.
+	 */
+	sy = py;
+	ey = py;
+	last = gd->hsize + gd->sy;
+	if (window_copy_unicode_uri_token(wme, py, 0, &tx, &tn, NULL) &&
+	    tx == csx && tn == cex) {
+		while (sy > 0 && window_copy_unicode_uri_link(wme, sy - 1, NULL)) {
+			sy--;
+			if (!window_copy_unicode_uri_token(wme, sy, 0, &tx, &tn,
+			    NULL) || !window_copy_unicode_uri_token(wme, sy, gd->sx,
+			    &nx, &ny, NULL) || tx != nx || tn != ny)
+				break;
+		}
+	}
+	if (window_copy_unicode_uri_token(wme, py, gd->sx, &tx, &tn, NULL) &&
+	    tx == csx && tn == cex) {
+		while (ey + 1 < last &&
+		    window_copy_unicode_uri_link(wme, ey, &tail)) {
+			ey++;
+			if (tail)
+				break;
+		}
+	}
+
+	/* Identify the candidate token on the first and last rows. */
+	if (sy == py) {
+		fsx = csx;
+		fex = cex;
+	} else if (!window_copy_unicode_uri_token(wme, sy, gd->sx,
+		&fsx, &fex, &indent))
+		return (window_copy_cmd_select_unicode(cs, token));
+	if (ey == py) {
+		lsx = csx;
+		lex = cex;
+	} else if (!window_copy_unicode_uri_token(wme, ey, 0,
+		&lsx, &lex, &indent))
+		return (window_copy_cmd_select_unicode(cs, token));
+
+	sx = fsx;
+	ex = lex;
+
+	/* Require a path separator or URI-scheme marker. */
+	for (ty = sy; ty <= ey; ty++) {
+		u_int start, end;
+
+		if (ty == sy) {
+			start = fsx;
+			end = fex;
+		} else if (ty == ey) {
+			start = lsx;
+			end = lex;
+		} else {
+			if (!window_copy_unicode_uri_token(wme, ty, 0, &start,
+			    &end, &indent))
+				return (window_copy_cmd_select_unicode(cs, token));
+			/* A continuation row must contain one token only. */
+			for (x = end; x < window_copy_unicode_line_length(gd, ty);
+			    x++) {
+				if (window_copy_unicode_classify(wme, x, ty) !=
+				    WINDOW_COPY_UNICODE_SPACE)
+					return (window_copy_cmd_select_unicode(cs, token));
+			}
+		}
+		for (x = start; x < end; x++) {
+			if (window_copy_unicode_uri_char(gd, x, ty, &c) &&
+			    (c == '/' || c == ':'))
+				marker = 1;
+		}
+	}
+	if (!marker)
+		return (window_copy_cmd_select_unicode(cs, token));
+
+	/* Exclude balanced punctuation which surrounds a URI in prose. */
+	first = 0;
+	lastchar = 0;
+	if (window_copy_unicode_uri_char(gd, fsx, sy, &first) &&
+	    window_copy_unicode_uri_char(gd, lex - 1, ey, &lastchar) &&
+	    ((first == '(' && lastchar == ')') ||
+	     (first == '<' && lastchar == '>') ||
+	     (first == '[' && lastchar == ']'))) {
+		sx = fsx + 1;
+		ex = lex - 1;
+	} else {
+		sx = fsx;
+		ex = lex;
+	}
+	if (sx == ex && sy == ey)
+		return (window_copy_cmd_select_unicode(cs, token));
+
+	/* Match the endpoint convention used by select-word-unicode in vi mode. */
+	if (data->modekeys == MODEKEY_VI) {
+		nx = ex;
+		ny = ey;
+		if (window_copy_unicode_previous(gd, &nx, &ny)) {
+			ex = nx;
+			ey = ny;
+		}
+	}
+
+	data->rectflag = 0;
+	window_copy_clear_selection(wme);
+	data->lineflag = LINE_SEL_NONE;
+	data->selflag = SEL_CHAR;
+	oldy = data->cy;
+	window_copy_acquire_cursor_up(wme, hsize, data->oy, oldy, sx, sy);
+	data->selrx = data->cx;
+	data->selry = screen_hsize(data->backing) + data->cy - data->oy;
+	data->endselry = data->selry;
+	window_copy_start_selection(wme);
+
+	hsize = screen_hsize(back_s);
+	oy = data->oy;
+	oldy = data->cy;
+	window_copy_acquire_cursor_down(wme, hsize, screen_size_y(back_s), oy,
+	    oldy, ex, ey, 1);
+	data->endselrx = data->cx;
+	data->endselry = screen_hsize(data->backing) + data->cy - data->oy;
+	data->cursordrag = CURSORDRAG_NONE;
+	data->selection_uses_cellused = 1;
+	data->selection_uses_uri = 1;
 	return (WINDOW_COPY_CMD_REDRAW);
 }
 
@@ -3845,11 +4271,35 @@ static const struct {
 	  .clear = WINDOW_COPY_CMD_CLEAR_ALWAYS,
 	  .f = window_copy_cmd_select_line
 	},
+	{ .command = "select-line-unicode",
+	  .args = { "", 0, 0, NULL },
+	  .flags = 0,
+	  .clear = WINDOW_COPY_CMD_CLEAR_ALWAYS,
+	  .f = window_copy_cmd_select_line_unicode
+	},
 	{ .command = "select-word",
 	  .args = { "", 0, 0, NULL },
 	  .flags = 0,
 	  .clear = WINDOW_COPY_CMD_CLEAR_ALWAYS,
 	  .f = window_copy_cmd_select_word
+	},
+	{ .command = "select-word-unicode",
+	  .args = { "", 0, 0, NULL },
+	  .flags = 0,
+	  .clear = WINDOW_COPY_CMD_CLEAR_ALWAYS,
+	  .f = window_copy_cmd_select_word_unicode
+	},
+	{ .command = "select-token-unicode",
+	  .args = { "", 0, 0, NULL },
+	  .flags = 0,
+	  .clear = WINDOW_COPY_CMD_CLEAR_ALWAYS,
+	  .f = window_copy_cmd_select_token_unicode
+	},
+	{ .command = "select-uri-unicode",
+	  .args = { "", 0, 0, NULL },
+	  .flags = 0,
+	  .clear = WINDOW_COPY_CMD_CLEAR_ALWAYS,
+	  .f = window_copy_cmd_select_uri
 	},
 	{ .command = "selection-mode",
 	  .args = { "", 0, 1, NULL },
@@ -5591,6 +6041,8 @@ window_copy_synchronize_cursor_end(struct window_mode_entry *wme, int begin,
 	struct window_copy_mode_data	*data = wme->data;
 	u_int				 xx, yy;
 
+	data->selection_uses_cellused = 0;
+	data->selection_uses_uri = 0;
 	xx = data->cx;
 	yy = screen_hsize(data->backing) + data->cy - data->oy;
 	switch (data->selflag) {
@@ -5744,6 +6196,8 @@ window_copy_start_selection(struct window_mode_entry *wme)
 {
 	struct window_copy_mode_data	*data = wme->data;
 
+	data->selection_uses_cellused = 0;
+	data->selection_uses_uri = 0;
 	data->selx = data->cx;
 	data->sely = screen_hsize(data->backing) + data->cy - data->oy;
 
@@ -5977,10 +6431,11 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	char				*buf;
-	size_t				 off;
+	size_t				 off, start = 0;
 	u_int				 i, xx, yy, sx, sy, ex, ey, ey_last;
 	u_int				 firstsx, lastex, restex, restsx, selx;
-	int				 keys;
+	u_int				 linesx, gutter, skip = 0;
+	int				 keys, space;
 
 	if (data->screen.sel == NULL && data->lineflag == LINE_SEL_NONE) {
 		buf = window_copy_match_at_cursor(data);
@@ -6012,8 +6467,11 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 		ex = xx; ey = yy;
 	}
 
-	/* Trim ex to end of line. */
-	ey_last = window_copy_find_length(wme, ey);
+	/* Trim ex to the line extent used for this kind of selection. */
+	if (data->selection_uses_cellused)
+		ey_last = window_copy_unicode_line_length(data->backing->grid, ey);
+	else
+		ey_last = window_copy_find_length(wme, ey);
 	if (ex > ey_last)
 		ex = ey_last;
 
@@ -6071,9 +6529,39 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 
 	/* Copy the lines. */
 	for (i = sy; i <= ey; i++) {
-		window_copy_copy_line(wme, &buf, &off, i,
-		    (i == sy ? firstsx : restsx),
-		    (i == ey ? lastex : restex));
+		linesx = (i == sy ? firstsx : restsx);
+		/* A URI continued on a diff row leaves out the repeated sign. */
+		if (data->selection_uses_uri && i != sy &&
+		    window_copy_unicode_diff_gutter(wme, i, &gutter) &&
+		    linesx <= gutter)
+			linesx = gutter + 1;
+		/* A wrapped paragraph's continuation leaves out its indent. */
+		if (i != sy && linesx < skip)
+			linesx = skip;
+		if (i == sy || !window_copy_unicode_is_wrapped(
+		    data->backing->grid, i - 1))
+			start = off;
+		window_copy_copy_line(wme, &buf, &off, i, linesx,
+		    (i == ey ? lastex : restex),
+		    data->selection_uses_cellused || !data->rectflag);
+
+		/*
+		 * Join a paragraph that a program wrapped at the render width:
+		 * drop the newline and put back a space the wrap took, leaving
+		 * out spaces the line was padded with past the pane width.
+		 */
+		skip = 0;
+		if (!data->rectflag && !data->selection_uses_uri && i < ey &&
+		    window_copy_unicode_prose_link(wme, i, &skip, &space) &&
+		    off > 0 && buf[off - 1] == '\n') {
+			off--;
+			while (off > start && buf[off - 1] == ' ')
+				off--;
+			if (space) {
+				buf = xrealloc(buf, off + 1);
+				buf[off++] = ' ';
+			}
+		}
 	}
 
 	/* Don't bother if no data. */
@@ -6088,6 +6576,8 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 		    GRID_LINE_WRAPPED || lastex != ey_last)
 			off -= 1;
 	}
+	if (data->selection_uses_uri)
+		window_copy_unicode_join_uri(buf, &off);
 	*len = off;
 	return (buf);
 }
@@ -6215,7 +6705,7 @@ window_copy_append_selection(struct window_mode_entry *wme)
 
 static void
 window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
-    u_int sy, u_int sx, u_int ex)
+    u_int sy, u_int sx, u_int ex, int used_only)
 {
 	struct window_copy_mode_data	*data = wme->data;
 	struct grid			*gd = data->backing->grid;
@@ -6236,9 +6726,12 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 	if (gl->flags & GRID_LINE_WRAPPED && gl->cellsize <= gd->sx)
 		wrapped = 1;
 
-	/* If the line was wrapped, don't strip spaces (use the full length). */
+	/*
+	 * Selections other than rectangles leave out the unstored gap a wide
+	 * character which did not fit at the end of a wrapped row left behind.
+	 */
 	if (wrapped)
-		xx = gl->cellsize;
+		xx = used_only ? gl->cellused : gl->cellsize;
 	else
 		xx = window_copy_find_length(wme, sy);
 	if (ex > xx)
@@ -6287,6 +6780,8 @@ window_copy_clear_selection(struct window_mode_entry *wme)
 	data->cursordrag = CURSORDRAG_NONE;
 	data->lineflag = LINE_SEL_NONE;
 	data->selflag = SEL_CHAR;
+	data->selection_uses_cellused = 0;
+	data->selection_uses_uri = 0;
 
 	py = screen_hsize(data->backing) + data->cy - data->oy;
 	px = window_copy_cursor_limit(wme, py, data->rectflag);
@@ -6301,6 +6796,2749 @@ window_copy_in_set(struct window_mode_entry *wme, u_int px, u_int py,
 	struct window_copy_mode_data	*data = wme->data;
 
 	return (grid_in_set(data->backing->grid, px, py, set));
+}
+
+/*
+ * A wrapped row is safe to cross only if all of it is visible at the current
+ * grid width, matching window_copy_copy_line().
+ */
+static int
+window_copy_unicode_is_wrapped(struct grid *gd, u_int py)
+{
+	struct grid_line	*gl;
+
+	if (py >= gd->hsize + gd->sy)
+		return (0);
+	gl = grid_get_line(gd, py);
+	return ((gl->flags & GRID_LINE_WRAPPED) && gl->cellsize <= gd->sx);
+}
+
+/*
+ * Preserve explicitly stored trailing spaces on a wrapped row.  cellused is
+ * the stored extent, unlike cellsize (allocation) or gd->sx (which can include
+ * unstored one-column gap before a wide character wraps).  Hard rows retain
+ * tmux's normal trimmed logical length.
+ */
+static u_int
+window_copy_unicode_line_length(struct grid *gd, u_int py)
+{
+	struct grid_line	*gl;
+
+	if (py >= gd->hsize + gd->sy)
+		return (0);
+	gl = grid_get_line(gd, py);
+	if (window_copy_unicode_is_wrapped(gd, py))
+		return (gl->cellused);
+	return (grid_line_length(gd, py));
+}
+
+/* Move a coordinate on the padding half of a wide cell to its leading cell. */
+static void
+window_copy_unicode_normalize(struct grid *gd, u_int *px, u_int py)
+{
+	struct grid_cell	gc;
+	u_int		len;
+
+	if (py >= gd->hsize + gd->sy)
+		return;
+	len = window_copy_unicode_line_length(gd, py);
+	if (*px >= len)
+		return;
+
+	grid_get_cell(gd, *px, py, &gc);
+	while ((gc.flags & GRID_FLAG_PADDING) && *px > 0) {
+		(*px)--;
+		grid_get_cell(gd, *px, py, &gc);
+	}
+}
+
+/* Classify every codepoint stored in one tmux grid cell. */
+static enum window_copy_unicode_class
+window_copy_unicode_classify(struct window_mode_entry *wme, u_int px,
+    u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct grid_cell		 gc;
+	size_t				 offset = 0;
+	int				 has_space = 0, all_word = 1;
+
+	if (py >= gd->hsize + gd->sy ||
+	    px >= window_copy_unicode_line_length(gd, py))
+		return (WINDOW_COPY_UNICODE_SPACE);
+	window_copy_unicode_normalize(gd, &px, py);
+	grid_get_cell(gd, px, py, &gc);
+	if (gc.flags & GRID_FLAG_TAB)
+		return (WINDOW_COPY_UNICODE_SPACE);
+	if (gc.attr & GRID_ATTR_CHARSET)
+		return (WINDOW_COPY_UNICODE_OTHER);
+	if (gc.data.size == 1 && (*gc.data.data == '+' || *gc.data.data == '-') &&
+	    window_copy_unicode_diff_sign(wme, px, py))
+		return (WINDOW_COPY_UNICODE_SPACE);
+
+	while (offset < gc.data.size) {
+		utf8proc_int32_t	 cp;
+		utf8proc_ssize_t	 used;
+		utf8proc_category_t	 category;
+
+		used = utf8proc_iterate(
+		    (const utf8proc_uint8_t *)gc.data.data + offset,
+		    gc.data.size - offset, &cp);
+		if (used <= 0)
+			return (WINDOW_COPY_UNICODE_OTHER);
+		offset += used;
+		category = utf8proc_category(cp);
+
+		if ((cp >= 0x0009 && cp <= 0x000d) || cp == 0x0085 ||
+		    category == UTF8PROC_CATEGORY_ZS ||
+		    category == UTF8PROC_CATEGORY_ZL ||
+		    category == UTF8PROC_CATEGORY_ZP) {
+			has_space = 1;
+			continue;
+		}
+
+		switch (category) {
+		case UTF8PROC_CATEGORY_LU:
+		case UTF8PROC_CATEGORY_LL:
+		case UTF8PROC_CATEGORY_LT:
+		case UTF8PROC_CATEGORY_LM:
+		case UTF8PROC_CATEGORY_LO:
+		case UTF8PROC_CATEGORY_MN:
+		case UTF8PROC_CATEGORY_MC:
+		case UTF8PROC_CATEGORY_ME:
+		case UTF8PROC_CATEGORY_ND:
+		case UTF8PROC_CATEGORY_NL:
+		case UTF8PROC_CATEGORY_NO:
+		case UTF8PROC_CATEGORY_PC:
+			break;
+		default:
+			all_word = 0;
+			break;
+		}
+	}
+	/* Whitespace wins for a mixed cell, so token selection cannot cross it. */
+	if (has_space)
+		return (WINDOW_COPY_UNICODE_SPACE);
+	if (offset != 0 && all_word)
+		return (WINDOW_COPY_UNICODE_WORD);
+	return (WINDOW_COPY_UNICODE_OTHER);
+}
+
+/* Return one ASCII codepoint from a cell, if it contains exactly one. */
+static int
+window_copy_unicode_uri_char(struct grid *gd, u_int px, u_int py, int *cpout)
+{
+	struct grid_cell	gc;
+	utf8proc_int32_t	cp;
+	utf8proc_ssize_t	used;
+
+	if (py >= gd->hsize + gd->sy ||
+	    px >= window_copy_unicode_line_length(gd, py))
+		return (0);
+	window_copy_unicode_normalize(gd, &px, py);
+	grid_get_cell(gd, px, py, &gc);
+	if (gc.flags & (GRID_FLAG_PADDING|GRID_FLAG_TAB) ||
+	    gc.attr & GRID_ATTR_CHARSET)
+		return (0);
+	used = utf8proc_iterate((const utf8proc_uint8_t *)gc.data.data,
+	    gc.data.size, &cp);
+	if (used <= 0 || (size_t)used != gc.data.size || cp > 0x7f)
+		return (0);
+	*cpout = (int)cp;
+	return (1);
+}
+
+/* URI-safe cell predicate. Non-ASCII letters and numbers are accepted. */
+static int
+window_copy_unicode_uri_cell(struct window_mode_entry *wme, u_int px,
+	u_int py)
+{
+	struct window_copy_mode_data *data = wme->data;
+	struct grid *gd = data->backing->grid;
+	struct grid_cell gc;
+	size_t offset = 0;
+	int count = 0;
+
+	if (window_copy_unicode_classify(wme, px, py) ==
+	    WINDOW_COPY_UNICODE_SPACE)
+		return (0);
+	window_copy_unicode_normalize(gd, &px, py);
+	grid_get_cell(gd, px, py, &gc);
+	if (gc.flags & (GRID_FLAG_PADDING|GRID_FLAG_TAB) ||
+	    gc.attr & GRID_ATTR_CHARSET)
+		return (0);
+	while (offset < gc.data.size) {
+		utf8proc_int32_t cp;
+		utf8proc_ssize_t used;
+		utf8proc_category_t category;
+
+		used = utf8proc_iterate(
+		    (const utf8proc_uint8_t *)gc.data.data + offset,
+		    gc.data.size - offset, &cp);
+		if (used <= 0)
+			return (0);
+		offset += used;
+		category = utf8proc_category(cp);
+		if (cp < 0x80) {
+			if (!(('a' <= cp && cp <= 'z') ||
+			    ('A' <= cp && cp <= 'Z') ||
+			    ('0' <= cp && cp <= '9') ||
+			    strchr("<>:/?#[]@!$&'()*+,;=%._~-\\", cp) != NULL))
+				return (0);
+		} else if (category != UTF8PROC_CATEGORY_LU &&
+		    category != UTF8PROC_CATEGORY_LL &&
+		    category != UTF8PROC_CATEGORY_LT &&
+		    category != UTF8PROC_CATEGORY_LM &&
+		    category != UTF8PROC_CATEGORY_LO &&
+		    category != UTF8PROC_CATEGORY_MN &&
+		    category != UTF8PROC_CATEGORY_MC &&
+		    category != UTF8PROC_CATEGORY_ME &&
+		    category != UTF8PROC_CATEGORY_ND &&
+		    category != UTF8PROC_CATEGORY_NL &&
+		    category != UTF8PROC_CATEGORY_NO &&
+		    category != UTF8PROC_CATEGORY_PC)
+			return (0);
+		count++;
+	}
+	return (count != 0);
+}
+
+/* Find the contiguous URI-safe run around hint.  The run may be embedded
+ * inside punctuation or a citation wrapper; only the run itself is copied. */
+static int
+window_copy_unicode_uri_token(struct window_mode_entry *wme, u_int py,
+	u_int hint, u_int *sx, u_int *ex, int *indent)
+{
+	struct window_copy_mode_data *data = wme->data;
+	struct grid *gd = data->backing->grid;
+	u_int len, x;
+
+	len = window_copy_unicode_line_length(gd, py);
+	if (len == 0)
+		return (0);
+	if (hint >= gd->sx) {
+		x = len;
+		while (x > 0 && window_copy_unicode_classify(wme, x - 1, py) ==
+		    WINDOW_COPY_UNICODE_SPACE)
+			x--;
+		if (x == 0)
+			return (0);
+		hint = x - 1;
+	} else {
+		if (hint >= len)
+			hint = len - 1;
+		window_copy_unicode_normalize(gd, &hint, py);
+		if (window_copy_unicode_classify(wme, hint, py) ==
+		    WINDOW_COPY_UNICODE_SPACE) {
+			if (hint != 0)
+				return (0);
+			while (hint < len &&
+			    window_copy_unicode_classify(wme, hint, py) ==
+			    WINDOW_COPY_UNICODE_SPACE)
+				hint++;
+			if (hint == len)
+				return (0);
+		}
+	}
+	/* A wrapper delimiter is allowed around a URI.  Search back to the
+	 * nearest URI-safe cell when the supplied edge hint is punctuation. */
+	if (!window_copy_unicode_uri_cell(wme, hint, py)) {
+		x = hint;
+		while (x > 0 && !window_copy_unicode_uri_cell(wme, x, py))
+			x--;
+		if (!window_copy_unicode_uri_cell(wme, x, py))
+			return (0);
+		hint = x;
+	}
+	x = hint;
+	while (x > 0 && window_copy_unicode_uri_cell(wme, x - 1, py))
+		x--;
+	*sx = x;
+	x = hint + 1;
+	while (x < len && window_copy_unicode_uri_cell(wme, x, py))
+		x++;
+	*ex = x;
+	if (indent != NULL)
+		*indent = (int)*sx;
+	return (1);
+}
+
+/* Return the single codepoint and display width of a cell, if it holds one. */
+static int
+window_copy_unicode_cell_cp(struct grid *gd, u_int px, u_int py, int *cpout,
+	u_int *width)
+{
+	struct grid_cell	gc;
+	utf8proc_int32_t	cp;
+	utf8proc_ssize_t	used;
+
+	if (py >= gd->hsize + gd->sy ||
+	    px >= window_copy_unicode_line_length(gd, py))
+		return (0);
+	window_copy_unicode_normalize(gd, &px, py);
+	grid_get_cell(gd, px, py, &gc);
+	if (gc.flags & (GRID_FLAG_PADDING|GRID_FLAG_TAB))
+		return (0);
+	used = utf8proc_iterate((const utf8proc_uint8_t *)gc.data.data,
+	    gc.data.size, &cp);
+	if (used <= 0 || (size_t)used != gc.data.size)
+		return (0);
+	*cpout = (int)cp;
+	if (width != NULL)
+		*width = gc.data.width;
+	return (1);
+}
+
+/*
+ * A frame row starts with a box-drawing character: table rules and tool-output
+ * frames are drawn to the full pane width, wider than the wrapped text.
+ */
+static int
+window_copy_unicode_frame_row(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct grid_cell		 gc;
+	u_int				 x, len;
+	int				 cp;
+
+	len = window_copy_unicode_line_length(gd, py);
+	for (x = 0; x < len; x++) {
+		if (window_copy_unicode_classify(wme, x, py) ==
+		    WINDOW_COPY_UNICODE_SPACE)
+			continue;
+		grid_get_cell(gd, x, py, &gc);
+		if (gc.attr & GRID_ATTR_CHARSET)
+			return (1);
+		return (window_copy_unicode_cell_cp(gd, x, py, &cp, NULL) &&
+		    cp >= 0x2500 && cp <= 0x257f);
+	}
+	return (0);
+}
+
+/* Characters before which a line must not be broken (UAX #14 CL CP EX IS SY HY NS). */
+static int
+window_copy_unicode_no_break_before(int cp)
+{
+	if (cp < 0x80)
+		return (cp != 0 && strchr("/.,:;!?)]}-%", cp) != NULL);
+	switch (cp) {
+	case 0x3001: case 0x3002: case 0xff0c: case 0xff0e: case 0xff1a:
+	case 0xff1b: case 0xff01: case 0xff1f: case 0xff09: case 0x300d:
+	case 0x300f: case 0x3011: case 0x3009: case 0x300b: case 0x3015:
+	case 0xff5d: case 0x30fc: case 0x30fb:
+		return (1);
+	}
+	return (0);
+}
+
+/* ASCII characters that do not end a word (UAX #14 AL and NU). */
+static int
+window_copy_unicode_word_char(int cp)
+{
+	return (cp < 0x80 && cp > ' ' && (isalnum(cp) ||
+	    strchr("_=&#@+~*^|\\`$", cp) != NULL));
+}
+
+/*
+ * Approximate the first unbreakable segment of the run from px on row py: the
+ * first character, the rest of an ASCII word, and following characters that
+ * must not start a line.  Shorter rather than longer when unsure.
+ */
+static u_int
+window_copy_unicode_uri_segment(struct grid *gd, u_int px, u_int ex, u_int py)
+{
+	u_int	w, width;
+	int	cp, word, sep = 0;
+
+	if (!window_copy_unicode_cell_cp(gd, px, py, &cp, &w))
+		return (1);
+	word = window_copy_unicode_word_char(cp);
+	width = w;
+	for (px += w; px < ex; px += w) {
+		if (!window_copy_unicode_cell_cp(gd, px, py, &cp, &w))
+			break;
+		if (window_copy_unicode_no_break_before(cp)) {
+			/* Letters may follow . , : ; inside a word (file.txt). */
+			sep = !(word && cp < 0x80 && strchr(".,:;", cp) != NULL);
+			width += w;
+			continue;
+		}
+		if (!word || sep || !window_copy_unicode_word_char(cp))
+			break;
+		width += w;
+	}
+	return (width);
+}
+
+/* A line may be broken after this cell without a space: '-', '/', or a wide cell. */
+static int
+window_copy_unicode_breaks_after(struct grid *gd, u_int px, u_int py)
+{
+	u_int	w;
+	int	cp;
+
+	if (!window_copy_unicode_cell_cp(gd, px, py, &cp, &w))
+		return (0);
+	return (w == 2 || cp == '-' || cp == '/');
+}
+
+/* The run on row py has a path or URI marker: '/', ':', or '.' before alnum. */
+static int
+window_copy_unicode_uri_path(struct grid *gd, u_int sx, u_int ex, u_int py)
+{
+	u_int	x;
+	int	c, n;
+
+	for (x = sx; x < ex; x++) {
+		if (!window_copy_unicode_uri_char(gd, x, py, &c))
+			continue;
+		if (c == '/' || c == ':')
+			return (1);
+		if (c == '.' && window_copy_unicode_uri_char(gd, x + 1, py, &n) &&
+		    isalnum(n))
+			return (1);
+	}
+	return (0);
+}
+
+/* The run on row py has a letter or a number: a bar of punctuation is not a word. */
+static int
+window_copy_unicode_uri_word(struct grid *gd, u_int sx, u_int ex, u_int py)
+{
+	u_int	x;
+	int	cp;
+
+	for (x = sx; x < ex; x++) {
+		if (window_copy_unicode_cell_cp(gd, x, py, &cp, NULL) &&
+		    (cp >= 0x80 || isalnum(cp)))
+			return (1);
+	}
+	return (0);
+}
+
+/* A run that ends in this cell is unfinished: '#', '=', '&', '-', '_', '%', '@'. */
+static int
+window_copy_unicode_uri_open(struct grid *gd, u_int px, u_int py)
+{
+	int	c;
+
+	return (window_copy_unicode_cell_cp(gd, px, py, &c, NULL) &&
+	    c > 0 && c < 0x80 && strchr("#=&-_%@", c) != NULL);
+}
+
+/*
+ * The continuation run on row py shows that it goes on with a path or URI
+ * rather than starting ordinary text: a separator or URI character, a file
+ * extension, or digits mixed with letters.
+ */
+static int
+window_copy_unicode_uri_evidence(struct grid *gd, u_int sx, u_int ex, u_int py)
+{
+	u_int	x;
+	int	c, n, digit = 0, letter = 0;
+
+	for (x = sx; x < ex; x++) {
+		if (!window_copy_unicode_cell_cp(gd, x, py, &c, NULL))
+			continue;
+		if (c >= 0x80) {
+			letter = 1;
+			continue;
+		}
+		if (c != 0 && strchr("/\\_:=&?#%@", c) != NULL)
+			return (1);
+		if (c == '.' && window_copy_unicode_uri_char(gd, x + 1, py, &n) &&
+		    isalnum(n))
+			return (1);
+		if (isdigit(c))
+			digit = 1;
+		else if (isalpha(c))
+			letter = 1;
+	}
+	return (digit && letter);
+}
+
+/* The ASCII character in a cell, or -1 if it holds anything else. */
+static int
+window_copy_unicode_ascii(struct grid *gd, u_int px, u_int py)
+{
+	int	c;
+
+	if (!window_copy_unicode_uri_char(gd, px, py, &c))
+		return (-1);
+	return (c);
+}
+
+/*
+ * Row py starts a line of a diff whose sign column is s: a line number, a
+ * space and a '+', '-' or ' ' sign, or a blank gutter and a '+' or '-' sign.
+ * *numbered is set for the former.
+ */
+static int
+window_copy_unicode_diff_row(struct grid *gd, u_int s, u_int py, int *sign,
+    int *numbered)
+{
+	u_int	x;
+	int	c;
+
+	if (s < 2)
+		return (0);
+	*sign = window_copy_unicode_ascii(gd, s, py);
+	if ((*sign != '+' && *sign != '-' && *sign != ' ') ||
+	    window_copy_unicode_ascii(gd, s - 1, py) != ' ')
+		return (0);
+	for (x = s - 1; x > 0; x--) {
+		c = window_copy_unicode_ascii(gd, x - 1, py);
+		if (c < '0' || c > '9')
+			break;
+	}
+	*numbered = (x != s - 1);
+	if (!*numbered && *sign == ' ')
+		return (0);
+	while (x > 0 && window_copy_unicode_ascii(gd, x - 1, py) == ' ')
+		x--;
+	return (x == 0);
+}
+
+/*
+ * A diff line drawn as "<number> <sign><text>" (Claude Code) repeats its '+'
+ * or '-' sign in the same column on each row it wraps onto, below a blank
+ * gutter.  Return whether the cell at px on row py is such a repeated sign:
+ * going up through the rows of the same diff line must reach its numbered
+ * row.
+ */
+static int
+window_copy_unicode_diff_sign(struct window_mode_entry *wme, u_int px,
+    u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 x, y, n;
+	int				 sign, upper, numbered;
+
+	sign = window_copy_unicode_ascii(gd, px, py);
+	if ((sign != '+' && sign != '-') || px < 2 ||
+	    (py > 0 && window_copy_unicode_is_wrapped(gd, py - 1)))
+		return (0);
+	for (x = 0; x < px; x++) {
+		if (window_copy_unicode_ascii(gd, x, py) != ' ')
+			return (0);
+	}
+	y = py;
+	for (n = 0; n < 64 && y > 0; n++) {
+		y--;
+		while (y > 0 && window_copy_unicode_is_wrapped(gd, y - 1))
+			y--;
+		if (!window_copy_unicode_diff_row(gd, px, y, &upper,
+		    &numbered) || upper != sign)
+			return (0);
+		if (numbered)
+			return (1);
+	}
+	return (0);
+}
+
+/* Return the column of the repeated diff sign that starts row py, if any. */
+static int
+window_copy_unicode_diff_gutter(struct window_mode_entry *wme, u_int py,
+    u_int *s)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 x = 0;
+
+	while (window_copy_unicode_ascii(gd, x, py) == ' ')
+		x++;
+	if (!window_copy_unicode_diff_sign(wme, x, py))
+		return (0);
+	*s = x;
+	return (1);
+}
+
+/*
+ * The last row of the logical line ending on row py which is not blank: a
+ * renderer may pad a line past the pane width, which leaves only spaces on the
+ * rows tmux wraps it onto.
+ */
+static u_int
+window_copy_unicode_content_row(struct grid *gd, u_int py)
+{
+	while (py > 0 && window_copy_unicode_is_wrapped(gd, py - 1) &&
+	    grid_line_length(gd, py) == 0)
+		py--;
+	return (py);
+}
+
+/*
+ * The width of the logical line which ends on row py, up to its last cell
+ * which is not a space.
+ */
+static u_int
+window_copy_unicode_logical_width(struct grid *gd, u_int py)
+{
+	u_int	w;
+
+	py = window_copy_unicode_content_row(gd, py);
+	w = grid_line_length(gd, py);
+	while (py > 0 && window_copy_unicode_is_wrapped(gd, py - 1)) {
+		py--;
+		w += window_copy_unicode_line_length(gd, py);
+	}
+	return (w);
+}
+
+/* The width a diff was wrapped at: its widest line near row py. */
+static u_int
+window_copy_unicode_diff_width(struct window_mode_entry *wme, u_int s,
+    u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int	y, z, last, first, end, w, width = 0;
+	u_int	total = gd->hsize + gd->sy;
+	int	sign, numbered;
+
+	first = (py > 16) ? py - 16 : 0;
+	end = (py + 17 < total) ? py + 17 : total;
+	for (y = first; y < end; y++) {
+		if (y > 0 && window_copy_unicode_is_wrapped(gd, y - 1))
+			continue;
+		/* Rows a context line was cut onto start below its text. */
+		if (!window_copy_unicode_diff_row(gd, s, y, &sign, &numbered) &&
+		    (z = window_copy_unicode_indent(wme, y)) != s + 1 &&
+		    z != s + 2)
+			continue;
+		last = y;
+		while (last + 1 < total &&
+		    window_copy_unicode_is_wrapped(gd, last))
+			last++;
+		w = window_copy_unicode_logical_width(gd, last);
+		if (w > width)
+			width = w;
+	}
+	return (width);
+}
+
+/*
+ * Compare the hyperlinks (OSC 8) of two cells: 1 if both carry the same link
+ * (the same URI, and the same id if both have one), -1 if only one carries a
+ * link or the links differ, 0 if neither carries one.
+ */
+static int
+window_copy_unicode_link_cmp(struct window_mode_entry *wme, u_int x1,
+    u_int y1, u_int x2, u_int y2)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct hyperlinks		*hl = data->screen.hyperlinks;
+	struct grid_cell		 gc1, gc2;
+	const char			*u1, *u2, *i1, *i2, *e1, *e2;
+
+	window_copy_unicode_normalize(gd, &x1, y1);
+	window_copy_unicode_normalize(gd, &x2, y2);
+	grid_get_cell(gd, x1, y1, &gc1);
+	grid_get_cell(gd, x2, y2, &gc2);
+	if (gc1.link == gc2.link)
+		return (gc1.link != 0);
+	if (gc1.link == 0 || gc2.link == 0 || hl == NULL ||
+	    !hyperlinks_get(hl, gc1.link, &u1, &i1, &e1) ||
+	    !hyperlinks_get(hl, gc2.link, &u2, &i2, &e2) ||
+	    strcmp(u1, u2) != 0 ||
+	    (*i1 != '\0' && *i2 != '\0' && strcmp(i1, i2) != 0))
+		return (-1);
+	return (1);
+}
+
+/*
+ * The linked text on both sides of the boundary between [sx,ex) on row py and
+ * [nsx,nex) on row ny, up to 16 cells each, appears in the URI of the link:
+ * the link shows its URI, which cannot have a space there.
+ */
+static int
+window_copy_unicode_link_text(struct window_mode_entry *wme, u_int sx,
+    u_int ex, u_int py, u_int nsx, u_int nex, u_int ny)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct hyperlinks		*hl = data->screen.hyperlinks;
+	struct grid_cell		 gc;
+	const char			*uri, *iid, *eid;
+	char				 buf[1024];
+	size_t				 off = 0;
+	u_int				 x, y, first, end, link, n;
+	int				 side;
+
+	grid_get_cell(gd, nsx, ny, &gc);
+	if (hl == NULL || gc.link == 0 ||
+	    !hyperlinks_get(hl, gc.link, &uri, &iid, &eid))
+		return (0);
+	for (side = 0; side < 2; side++) {
+		if (side == 0) {
+			y = py;
+			x = ex - 1;
+			window_copy_unicode_normalize(gd, &x, y);
+			grid_get_cell(gd, x, y, &gc);
+			link = gc.link;
+			for (first = ex, n = 0; first > sx && n < 16; first--) {
+				grid_get_cell(gd, first - 1, y, &gc);
+				if (gc.flags & GRID_FLAG_PADDING)
+					continue;
+				if (gc.link != link)
+					break;
+				n++;
+			}
+			end = ex;
+		} else {
+			y = ny;
+			link = gc.link;
+			first = nsx;
+			for (end = nsx, n = 0; end < nex && n < 16; end++) {
+				grid_get_cell(gd, end, y, &gc);
+				if (gc.flags & GRID_FLAG_PADDING)
+					continue;
+				if (gc.link != link)
+					break;
+				n++;
+			}
+		}
+		for (x = first; x < end; x++) {
+			grid_get_cell(gd, x, y, &gc);
+			if (gc.flags & GRID_FLAG_PADDING)
+				continue;
+			if (off + gc.data.size >= sizeof buf)
+				return (0);
+			memcpy(buf + off, gc.data.data, gc.data.size);
+			off += gc.data.size;
+		}
+		if (side == 0)
+			grid_get_cell(gd, nsx, ny, &gc);
+	}
+	buf[off] = '\0';
+	return (off != 0 && strstr(uri, buf) != NULL);
+}
+
+/*
+ * Compare the styles of two cells: 1 if they are the same and not the
+ * default, 0 if both are the default, -1 if they differ.
+ */
+static int
+window_copy_unicode_style_cmp(struct grid *gd, u_int x1, u_int y1, u_int x2,
+    u_int y2)
+{
+	struct grid_cell	gc1, gc2;
+	int			a1, a2;
+
+	window_copy_unicode_normalize(gd, &x1, y1);
+	window_copy_unicode_normalize(gd, &x2, y2);
+	grid_get_cell(gd, x1, y1, &gc1);
+	grid_get_cell(gd, x2, y2, &gc2);
+	a1 = gc1.attr & ~GRID_ATTR_CHARSET;
+	a2 = gc2.attr & ~GRID_ATTR_CHARSET;
+	if (gc1.fg != gc2.fg || gc1.bg != gc2.bg || gc1.us != gc2.us || a1 != a2)
+		return (-1);
+	return (gc1.fg != 8 || gc1.bg != 8 || a1 != 0);
+}
+
+/* All cells of the run [sx,ex) on row py are drawn in one style. */
+static int
+window_copy_unicode_uniform(struct grid *gd, u_int sx, u_int ex, u_int py)
+{
+	u_int	x;
+
+	for (x = sx + 1; x < ex; x++) {
+		if (window_copy_unicode_style_cmp(gd, sx, py, x, py) < 0)
+			return (0);
+	}
+	return (1);
+}
+
+/*
+ * The runs at a boundary are set off from the text next to them on their own
+ * rows by their style: the cell before [sx,ex) on row py, or the cell after
+ * [nsx,nex) on row ny, is drawn differently (inline code within prose).
+ */
+static int
+window_copy_unicode_span(struct grid *gd, u_int sx, u_int ex, u_int py,
+    u_int nsx, u_int nex, u_int ny)
+{
+	if (sx > 0 &&
+	    window_copy_unicode_style_cmp(gd, sx - 1, py, ex - 1, py) < 0)
+		return (1);
+	return (nex < window_copy_unicode_line_length(gd, ny) &&
+	    window_copy_unicode_style_cmp(gd, nex, ny, nsx, ny) < 0);
+}
+
+/*
+ * Estimate the width at which the text around row py was rendered: the longest
+ * hard row nearby.  Programs that wrap their own output (Claude Code, Codex)
+ * fill a row completely only when they split an over-long word, and tmux keeps
+ * such hard rows at the width of the moment even after the pane is resized.
+ * Soft-wrapped rows and the rows that end them reflect tmux's own width and are
+ * ignored, as are frame rows (Codex draws table rules and tool-output frames one
+ * column wider than its wrapped text).
+ */
+static u_int
+window_copy_unicode_render_width(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int	y, first, end, len, width = 0, total = gd->hsize + gd->sy;
+
+	first = (py > 16) ? py - 16 : 0;
+	end = (py + 17 < total) ? py + 17 : total;
+	for (y = first; y < end; y++) {
+		if (window_copy_unicode_is_wrapped(gd, y) ||
+		    (y > 0 && window_copy_unicode_is_wrapped(gd, y - 1)) ||
+		    window_copy_unicode_frame_row(wme, y))
+			continue;
+		len = window_copy_unicode_line_length(gd, y);
+		if (len > width)
+			width = len;
+	}
+	return (width);
+}
+
+/*
+ * Programs such as Codex and Claude Code wrap paragraphs at the render width
+ * themselves and continue them on hard rows indented to the paragraph's text.
+ * The helpers below recognise such a continuation, so a copy can join it.
+ */
+enum window_copy_unicode_lead {
+	WINDOW_COPY_UNICODE_LEAD_BLANK,
+	WINDOW_COPY_UNICODE_LEAD_PLAIN,
+	WINDOW_COPY_UNICODE_LEAD_PROSE,
+	WINDOW_COPY_UNICODE_LEAD_HEADER,
+	WINDOW_COPY_UNICODE_LEAD_TOOL,
+	WINDOW_COPY_UNICODE_LEAD_FRAME
+};
+
+/* First non-space column of row py; the row length when it is blank. */
+static u_int
+window_copy_unicode_indent(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 x, len;
+
+	len = window_copy_unicode_line_length(gd, py);
+	for (x = 0; x < len; x++) {
+		if (window_copy_unicode_classify(wme, x, py) !=
+		    WINDOW_COPY_UNICODE_SPACE)
+			break;
+	}
+	return (x);
+}
+
+/* First row of the logical line containing row py. */
+static u_int
+window_copy_unicode_line_start(struct grid *gd, u_int py)
+{
+	while (py > 0 && window_copy_unicode_is_wrapped(gd, py - 1))
+		py--;
+	return (py);
+}
+
+/* Tool-output markers: Codex draws └ ├ │, Claude Code ⎿. */
+static int
+window_copy_unicode_tool_mark(int cp)
+{
+	return (cp == 0x2514 || cp == 0x251c || cp == 0x2502 || cp == 0x23bf);
+}
+
+/*
+ * A marker at px on row py: one to three non-space cells, at most three
+ * columns wide and without letters ("•", "1.", "└"), then one to three
+ * spaces and text.  *ts is set to the column of the text, *first to the
+ * marker's first character.
+ */
+static int
+window_copy_unicode_marker(struct window_mode_entry *wme, u_int px, u_int py,
+    u_int *ts, int *first)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	utf8proc_category_t		 category;
+	u_int				 x = px, w, end, len;
+	int				 cp;
+
+	len = window_copy_unicode_line_length(gd, py);
+	while (x < len && window_copy_unicode_classify(wme, x, py) !=
+	    WINDOW_COPY_UNICODE_SPACE) {
+		if (!window_copy_unicode_cell_cp(gd, x, py, &cp, &w))
+			return (0);
+		category = utf8proc_category(cp);
+		if (category >= UTF8PROC_CATEGORY_LU &&
+		    category <= UTF8PROC_CATEGORY_LO)
+			return (0);
+		if (x == px)
+			*first = cp;
+		x += w;
+		if (x - px > 3)
+			return (0);
+	}
+	end = x;
+	while (x < len && window_copy_unicode_classify(wme, x, py) ==
+	    WINDOW_COPY_UNICODE_SPACE)
+		x++;
+	if (end == px || x == end || x - end > 3 || x >= len)
+		return (0);
+	*ts = x;
+	return (1);
+}
+
+/* A new list item starts at px on row py: "- ", "•", "1. ", "2) " and so on. */
+static int
+window_copy_unicode_list_item(struct window_mode_entry *wme, u_int px,
+    u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 x = px, w;
+	int				 cp;
+
+	if (!window_copy_unicode_cell_cp(gd, x, py, &cp, &w))
+		return (0);
+	if (cp >= '0' && cp <= '9') {
+		while (x - px < 3 &&
+		    isdigit(window_copy_unicode_ascii(gd, x, py)))
+			x++;
+		cp = window_copy_unicode_ascii(gd, x, py);
+		if (cp != '.' && cp != ')')
+			return (0);
+		w = 1;
+	} else if (cp != '-' && cp != '*' && cp != '+' && cp != '>' &&
+	    cp != 0x2022 && cp != 0x25cf && cp != 0x23fa && cp != 0x25e6 &&
+	    cp != 0x25aa && cp != 0x203a)
+		return (0);
+	return (window_copy_unicode_classify(wme, x + w, py) ==
+	    WINDOW_COPY_UNICODE_SPACE && x + w <
+	    window_copy_unicode_line_length(gd, py));
+}
+
+/* Row py has a number at px: digits, then neither a letter nor a digit. */
+static int
+window_copy_unicode_numbered(struct grid *gd, u_int px, u_int py)
+{
+	u_int	 x = px;
+
+	while (isdigit(window_copy_unicode_ascii(gd, x, py)))
+		x++;
+	return (x != px && x < window_copy_unicode_line_length(gd, py) &&
+	    !isalnum(window_copy_unicode_ascii(gd, x, py)));
+}
+
+/*
+ * Whether row py2 holds from column px2 a numbered line (as from grep -n) with
+ * a number no smaller than the one row py1 holds from column px1.
+ */
+static int
+window_copy_unicode_numbered_after(struct grid *gd, u_int px1, u_int py1,
+    u_int px2, u_int py2)
+{
+	u_int	n1 = 0, n2 = 0, x;
+
+	if (!window_copy_unicode_numbered(gd, px1, py1) ||
+	    !window_copy_unicode_numbered(gd, px2, py2))
+		return (0);
+	for (x = px1; x < px1 + 9 &&
+	    isdigit(window_copy_unicode_ascii(gd, x, py1)); x++)
+		n1 = n1 * 10 + window_copy_unicode_ascii(gd, x, py1) - '0';
+	for (x = px2; x < px2 + 9 &&
+	    isdigit(window_copy_unicode_ascii(gd, x, py2)); x++)
+		n2 = n2 * 10 + window_copy_unicode_ascii(gd, x, py2) - '0';
+	return (n2 >= n1);
+}
+
+/*
+ * Whether row py holds from column px a line which grep -n printed for one of
+ * several files: a file name with a dot or slash, then a colon or hyphen, the
+ * line number and another ("input.c:1358:").
+ */
+static int
+window_copy_unicode_grep_named(struct grid *gd, u_int px, u_int py)
+{
+	u_int	x;
+	int	c, file = 0;
+
+	for (x = px; x < px + 128; x++) {
+		c = window_copy_unicode_ascii(gd, x, py);
+		if ((c == ':' || c == '-') && x != px &&
+		    isdigit(window_copy_unicode_ascii(gd, x + 1, py)))
+			break;
+		if (c == '.' || c == '/')
+			file = 1;
+		else if (c < 0 || (!isalnum(c) && c != '_' && c != '-' &&
+		    c != '+'))
+			return (0);
+	}
+	if (!file || x == px + 128)
+		return (0);
+	for (x++; isdigit(window_copy_unicode_ascii(gd, x, py)); x++)
+		/* nothing */;
+	c = window_copy_unicode_ascii(gd, x, py);
+	return (c == ':' || c == '-');
+}
+
+/*
+ * Classify the logical line starting at row py by how it begins.  *ind is set
+ * to its indent and *ts to the column its text starts at, which continuation
+ * rows are indented to.
+ */
+static enum window_copy_unicode_lead
+window_copy_unicode_lead(struct window_mode_entry *wme, u_int py, u_int *ind,
+    u_int *ts)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct grid_cell		 gc;
+	u_int				 x, w, hx, len;
+	int				 cp, c, first = 0;
+
+	len = window_copy_unicode_line_length(gd, py);
+	*ind = *ts = x = window_copy_unicode_indent(wme, py);
+	if (x >= len)
+		return (WINDOW_COPY_UNICODE_LEAD_BLANK);
+	grid_get_cell(gd, x, py, &gc);
+	if (gc.attr & GRID_ATTR_CHARSET)
+		return (WINDOW_COPY_UNICODE_LEAD_FRAME);
+	if (!window_copy_unicode_cell_cp(gd, x, py, &cp, &w))
+		return (WINDOW_COPY_UNICODE_LEAD_PLAIN);
+	if (cp >= 0x2500 && cp <= 0x257f && !window_copy_unicode_tool_mark(cp))
+		return (WINDOW_COPY_UNICODE_LEAD_FRAME);
+
+	/* Tool output, however much its own text is indented after the mark. */
+	if (window_copy_unicode_tool_mark(cp) && (x + w >= len ||
+	    window_copy_unicode_classify(wme, x + w, py) ==
+	    WINDOW_COPY_UNICODE_SPACE)) {
+		for (*ts = x + w; *ts < len; (*ts)++) {
+			if (window_copy_unicode_classify(wme, *ts, py) !=
+			    WINDOW_COPY_UNICODE_SPACE)
+				break;
+		}
+		return (WINDOW_COPY_UNICODE_LEAD_TOOL);
+	}
+
+	/* A Claude Code tool call "● Name(command"; its bullet may be blank. */
+	hx = 0;
+	if (x == 0 && (cp == 0x25cf || cp == 0x23fa) &&
+	    window_copy_unicode_ascii(gd, w, py) == ' ')
+		hx = w + 1;
+	else if (x == 2)
+		hx = 2;
+	if (hx != 0 && isupper(window_copy_unicode_ascii(gd, hx, py))) {
+		while (isalpha(c = window_copy_unicode_ascii(gd, ++hx, py)))
+			/* nothing */;
+		if (c == '(') {
+			*ts = hx;
+			return (WINDOW_COPY_UNICODE_LEAD_HEADER);
+		}
+	}
+
+	if (window_copy_unicode_marker(wme, *ind, py, ts, &first)) {
+		if (window_copy_unicode_tool_mark(first))
+			return (WINDOW_COPY_UNICODE_LEAD_TOOL);
+		return (WINDOW_COPY_UNICODE_LEAD_PROSE);
+	}
+	*ts = *ind;
+	return (WINDOW_COPY_UNICODE_LEAD_PLAIN);
+}
+
+/*
+ * The mark (└ ├ │ ⎿) of the tool output which the line starting on row py is
+ * part of, or 0: it and the lines above it up to a line which starts with such
+ * a mark are blank or indented at least four columns.
+ */
+static int
+window_copy_unicode_in_tool(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	enum window_copy_unicode_lead	 lead;
+	u_int				 y = py, k, ind, ts;
+	int				 cp;
+
+	for (k = 0; k < 64; k++) {
+		lead = window_copy_unicode_lead(wme, y, &ind, &ts);
+		if (lead == WINDOW_COPY_UNICODE_LEAD_TOOL &&
+		    window_copy_unicode_cell_cp(gd, ind, y, &cp, NULL))
+			return (cp);
+		if (lead != WINDOW_COPY_UNICODE_LEAD_BLANK && ind < 4)
+			return (0);
+		if (y == 0)
+			return (0);
+		y = window_copy_unicode_line_start(gd, y - 1);
+	}
+	return (0);
+}
+
+/*
+ * The marker which opens a message of Claude Code or Codex on row py, or 0: a
+ * narrow symbol other than ASCII in the first column, then a space ("●", "•",
+ * "›", "✻"; Claude Code's messages start with "●" or "⏺", Codex's with "•" or
+ * "›").
+ */
+static int
+window_copy_unicode_message(struct grid *gd, u_int py)
+{
+	u_int	w;
+	int	cp, c;
+
+	if (!window_copy_unicode_cell_cp(gd, 0, py, &cp, &w) || cp < 0x80 ||
+	    w != 1 || window_copy_unicode_ascii(gd, 1, py) != ' ')
+		return (0);
+	c = utf8proc_category(cp);
+	if (c >= UTF8PROC_CATEGORY_LU && c <= UTF8PROC_CATEGORY_NO)
+		return (0);
+	return (cp);
+}
+
+/*
+ * Whether row py opens a message, or a tool call whose bullet was blank (it
+ * blinks while the tool runs), or is a rule from the first column: the border
+ * of a prompt box, which separates what was drawn at different times.
+ */
+static int
+window_copy_unicode_opens(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	u_int				 ind, ts;
+	int				 cp;
+
+	if (window_copy_unicode_message(data->backing->grid, py) != 0)
+		return (1);
+	if (window_copy_unicode_cell_cp(data->backing->grid, 0, py, &cp, NULL) &&
+	    cp == 0x2500)
+		return (1);
+	return (window_copy_unicode_lead(wme, py, &ind, &ts) ==
+	    WINDOW_COPY_UNICODE_LEAD_HEADER);
+}
+
+/*
+ * The marker of the message row py belongs to: the nearest row above it with
+ * text in the first column, if that opens a message.
+ */
+static int
+window_copy_unicode_renderer(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 k;
+
+	for (k = 0; k < 512; k++) {
+		py = window_copy_unicode_line_start(gd, py);
+		if (window_copy_unicode_classify(wme, 0, py) !=
+		    WINDOW_COPY_UNICODE_SPACE)
+			return (window_copy_unicode_message(gd, py));
+		if (py == 0)
+			break;
+		py--;
+	}
+	return (0);
+}
+
+/*
+ * Where the logical line ending on row py has a run of narrow characters other
+ * than spaces longer than limit columns, such as a URI which did not fit in a
+ * row and was not broken: one more than the width of the line before the run,
+ * or 0 if there is none.
+ */
+static u_int
+window_copy_unicode_overflow(struct window_mode_entry *wme, u_int py,
+    u_int limit)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y, px, len, w, col = 0, start = 0, run = 0;
+	int				 cp;
+
+	for (y = window_copy_unicode_line_start(gd, py); y <= py; y++) {
+		len = window_copy_unicode_line_length(gd, y);
+		for (px = 0; px < len; px += w) {
+			if (!window_copy_unicode_cell_cp(gd, px, y, &cp, &w) ||
+			    w != 1 || window_copy_unicode_classify(wme, px, y) ==
+			    WINDOW_COPY_UNICODE_SPACE) {
+				if (w == 0 || w > 2)
+					w = 1;
+				run = 0;
+			} else if (run++ == 0)
+				start = col;
+			if (run > limit)
+				return (start + 1);
+			col += w;
+		}
+	}
+	return (0);
+}
+
+/*
+ * The width of the logical line ending on row py without its last word, if a
+ * long run of spaces sets that short word apart past the width of the pane: a
+ * renderer padded the line for a wider pane and drew the word after the
+ * padding.  0 if there is no such word.
+ */
+static u_int
+window_copy_unicode_stray(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 px, w, tail = 0, run = 0, lw;
+	int				 cp;
+
+	lw = window_copy_unicode_logical_width(gd, py);
+	py = window_copy_unicode_content_row(gd, py);
+	if ((px = grid_line_length(gd, py)) == 0)
+		return (0);
+	px--;
+	while (window_copy_unicode_classify(wme, px, py) !=
+	    WINDOW_COPY_UNICODE_SPACE) {
+		if (!window_copy_unicode_cell_cp(gd, px, py, &cp, &w))
+			w = 1;
+		tail += w;
+		if (tail > 16 || !window_copy_unicode_previous(gd, &px, &py))
+			return (0);
+	}
+	while (window_copy_unicode_classify(wme, px, py) ==
+	    WINDOW_COPY_UNICODE_SPACE) {
+		run++;
+		if (!window_copy_unicode_previous(gd, &px, &py))
+			return (0);
+	}
+	if (run < 16 || lw < tail + gd->sx)
+		return (0);
+	return (lw - tail - run);
+}
+
+/*
+ * Whether hard row py is part of a command Claude Code shows below ⎿ ("$ ls")
+ * in a group of tool calls.
+ */
+static int
+window_copy_unicode_command_row(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	enum window_copy_unicode_lead	 lead;
+	u_int				 k, y, ind, ts;
+	int				 cp;
+
+	y = window_copy_unicode_line_start(gd, py);
+	for (k = 0; k < 8; k++) {
+		lead = window_copy_unicode_lead(wme, y, &ind, &ts);
+		if (lead == WINDOW_COPY_UNICODE_LEAD_TOOL)
+			return (window_copy_unicode_cell_cp(gd, ind, y, &cp,
+			    NULL) && cp == 0x23bf &&
+			    window_copy_unicode_cell_cp(gd, ts, y, &cp, NULL) &&
+			    cp == '$' && window_copy_unicode_classify(wme, ts + 1,
+			    y) == WINDOW_COPY_UNICODE_SPACE);
+		if (lead == WINDOW_COPY_UNICODE_LEAD_BLANK || ind < 5 || y == 0)
+			return (0);
+		y = window_copy_unicode_line_start(gd, y - 1);
+	}
+	return (0);
+}
+
+/*
+ * The width text near row py was wrapped at: the widest hard logical line
+ * within 16 rows and inside the same message, leaving out frames.  Logical
+ * lines matter because tmux soft-wraps rows rendered for a wider pane.  A line
+ * with a word longer than a row, such as a URI that was not broken, counts
+ * only up to that word, except in a tool header ("● Bash(") and in
+ * Claude Code's tool output, where it cuts such words.  A word drawn after
+ * padding past the pane width counts not at all.  It cuts tool output (below
+ * ⎿) five columns short of its width: those lines are left out and *tool is
+ * set to the widest of them.  *tight, if not NULL, is set to 2 when a line is
+ * wider than the pane, else to 1 when a row is likely to reach the width: a
+ * truncation note, a row of output holding one long word which goes on, or a
+ * tool header of two rows.
+ */
+static u_int
+window_copy_unicode_prose_width(struct window_mode_entry *wme, u_int py,
+    u_int *tool, int *tight)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	enum window_copy_unicode_lead	 lead = WINDOW_COPY_UNICODE_LEAD_BLANK;
+	u_int				 y, lo, hi, ind = 0, ts, w, run;
+	u_int				 width = 0, total = gd->hsize + gd->sy;
+	u_int				 hrows = 0, x;
+	int				 mark, cp, header = 0, cut = 0;
+	int				 note = 0, wide = 0, command = 0;
+	int				 skip;
+
+	/* Commands shown below ⎿ count only for themselves. */
+	skip = !window_copy_unicode_command_row(wme, py);
+
+	lo = window_copy_unicode_line_start(gd, py);
+	while (!window_copy_unicode_opens(wme, lo) && lo > 0 && py - lo < 16)
+		lo = window_copy_unicode_line_start(gd, lo - 1);
+	for (hi = py + 1; hi < total && hi - py <= 16; hi++) {
+		if (!window_copy_unicode_is_wrapped(gd, hi - 1) &&
+		    window_copy_unicode_opens(wme, hi))
+			break;
+	}
+
+	*tool = 0;
+	mark = window_copy_unicode_in_tool(wme, lo);
+	for (y = lo; y < hi; y++) {
+		if (y == lo || !window_copy_unicode_is_wrapped(gd, y - 1)) {
+			lead = window_copy_unicode_lead(wme, y, &ind, &ts);
+			if (y == lo)
+				header = (lead == WINDOW_COPY_UNICODE_LEAD_HEADER);
+			if (lead == WINDOW_COPY_UNICODE_LEAD_TOOL &&
+			    window_copy_unicode_cell_cp(gd, ind, y, &cp, NULL)) {
+				mark = cp;
+				header = 0;
+				/* A command shown below ⎿ ("$ ls") is wrapped. */
+				command = (cp == 0x23bf &&
+				    window_copy_unicode_cell_cp(gd, ts, y, &cp,
+				    NULL) && cp == '$' &&
+				    window_copy_unicode_classify(wme, ts + 1, y) ==
+				    WINDOW_COPY_UNICODE_SPACE);
+			} else if (lead != WINDOW_COPY_UNICODE_LEAD_BLANK &&
+			    ind < 4) {
+				mark = 0;
+				command = 0;
+				if (y != lo)
+					header = 0;
+			}
+		}
+		if (window_copy_unicode_is_wrapped(gd, y) ||
+		    lead == WINDOW_COPY_UNICODE_LEAD_FRAME ||
+		    lead == WINDOW_COPY_UNICODE_LEAD_BLANK || (command && skip))
+			continue;
+		w = window_copy_unicode_logical_width(gd, y);
+		if (w > gd->sx && (run = window_copy_unicode_stray(wme, y)) != 0)
+			w = run;
+		if (header)
+			hrows++;
+		if (ind == 5 && window_copy_unicode_cell_cp(gd, 5, y, &cp,
+		    NULL) && cp == 0x2026 &&
+		    window_copy_unicode_ascii(gd, 7, y) == '+')
+			note = 1;
+		else if (w > gd->sx)
+			wide = 1;
+		else if (mark == 0x23bf && y + 1 < total && (x = (lead ==
+		    WINDOW_COPY_UNICODE_LEAD_TOOL) ? ts : ind) + 20 <= w &&
+		    window_copy_unicode_word_width(wme, x, y, 1, w) == w - x &&
+		    window_copy_unicode_indent(wme, y + 1) == 5 &&
+		    window_copy_unicode_cell_cp(gd, 5, y + 1, &cp, NULL) &&
+		    cp != 0x2026)
+			cut = 1;
+		if (!header && mark != 0x23bf && ind < gd->sx &&
+		    (run = window_copy_unicode_overflow(wme, y,
+		    gd->sx - ind)) != 0 && run - 1 < w)
+			w = run - 1;
+		if (mark == 0x23bf) {
+			if (w > *tool)
+				*tool = w;
+		} else if (w > width)
+			width = w;
+	}
+	if (tight != NULL)
+		*tight = wide ? 2 : (cut || note || hrows > 1);
+	return (width);
+}
+
+/*
+ * Width of the space-delimited word starting (forward) or ending (backward)
+ * at px on row py, across soft wraps, counting at most limit columns.
+ */
+static u_int
+window_copy_unicode_word_width(struct window_mode_entry *wme, u_int px,
+    u_int py, int forward, u_int limit)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 width = 0, w;
+	int				 cp;
+
+	window_copy_unicode_normalize(gd, &px, py);
+	while (width <= limit) {
+		if (window_copy_unicode_classify(wme, px, py) ==
+		    WINDOW_COPY_UNICODE_SPACE)
+			break;
+		if (!window_copy_unicode_cell_cp(gd, px, py, &cp, &w))
+			w = 1;
+		width += w;
+		if (forward ? !window_copy_unicode_next(gd, &px, &py) :
+		    !window_copy_unicode_previous(gd, &px, &py))
+			break;
+	}
+	return (width);
+}
+
+/*
+ * Row py + 1, indented to column x, continues a diff line that Claude Code
+ * wrapped at the diff's width: after a repeated '+' or '-' sign, or below the
+ * blank sign of a context line ("  12  text": a number, a space and a blank
+ * sign), each continuation indented past it.  *s is set to the sign column.
+ */
+static int
+window_copy_unicode_diff_continued(struct window_mode_entry *wme, u_int py,
+    u_int x, u_int *s)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y = py, k, z, least = x;
+
+	if (window_copy_unicode_diff_gutter(wme, py + 1, s))
+		return (1);
+	for (k = 0; k < 256; k++) {
+		y = window_copy_unicode_line_start(gd, y);
+		z = window_copy_unicode_indent(wme, y);
+		if (z + 3 <= least &&
+		    isdigit(window_copy_unicode_ascii(gd, z, y))) {
+			while (isdigit(window_copy_unicode_ascii(gd, z, y)))
+				z++;
+			if (window_copy_unicode_ascii(gd, z, y) != ' ' ||
+			    window_copy_unicode_ascii(gd, z + 1, y) != ' ' ||
+			    least <= z + 1)
+				return (0);
+			*s = z + 1;
+			return (1);
+		}
+		if (z < 3 || y == 0)
+			return (0);
+		if (z < least)
+			least = z;
+		y--;
+	}
+	return (0);
+}
+
+/*
+ * Row py starts a line of a numbered listing whose text starts at column t
+ * (Claude Code's file previews): spaces, a line number which ends at column
+ * t - 2, and a space or the end of the row.
+ */
+static int
+window_copy_unicode_listing_row(struct grid *gd, u_int t, u_int py)
+{
+	u_int	 x;
+
+	if (t < 2 || !isdigit(window_copy_unicode_ascii(gd, t - 2, py)) ||
+	    window_copy_unicode_ascii(gd, t - 1, py) != ' ')
+		return (0);
+	for (x = t - 2; x > 0; x--) {
+		if (!isdigit(window_copy_unicode_ascii(gd, x - 1, py)))
+			break;
+	}
+	while (x > 0 && window_copy_unicode_ascii(gd, x - 1, py) == ' ')
+		x--;
+	return (x == 0);
+}
+
+/*
+ * Row py continues a line of a numbered listing whose text starts at column
+ * t: it is indented to the text, or one column more where the cut fell
+ * before a space, and so is each row up to the line's numbered row.
+ */
+static int
+window_copy_unicode_listing_more(struct window_mode_entry *wme, u_int t,
+    u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y = py, x, k;
+
+	for (k = 0; k < 64 && y > 0; k++) {
+		x = window_copy_unicode_indent(wme, y);
+		if (x != t && x != t + 1)
+			return (0);
+		y = window_copy_unicode_line_start(gd, y - 1);
+		if (window_copy_unicode_listing_row(gd, t, y))
+			return (1);
+	}
+	return (0);
+}
+
+/*
+ * The width a numbered listing was cut at: its widest line near row py, or 0
+ * unless there are at least two numbered lines.
+ */
+static u_int
+window_copy_unicode_listing_width(struct window_mode_entry *wme, u_int t,
+    u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y, last, first, end, w, total;
+	u_int				 width = 0, n = 0;
+
+	total = gd->hsize + gd->sy;
+	first = (py > 16) ? py - 16 : 0;
+	end = (py + 17 < total) ? py + 17 : total;
+	for (y = first; y < end; y++) {
+		if (y > 0 && window_copy_unicode_is_wrapped(gd, y - 1))
+			continue;
+		if (window_copy_unicode_listing_row(gd, t, y))
+			n++;
+		else if (!window_copy_unicode_listing_more(wme, t, y))
+			continue;
+		last = y;
+		while (last + 1 < total &&
+		    window_copy_unicode_is_wrapped(gd, last))
+			last++;
+		w = window_copy_unicode_logical_width(gd, last);
+		if (w > width)
+			width = w;
+	}
+	return (n < 2 ? 0 : width);
+}
+
+/* Characters after which a line must not be broken (UAX #14 OP, wide forms). */
+static int
+window_copy_unicode_no_break_after(int cp)
+{
+	switch (cp) {
+	case 0xff08: case 0x300c: case 0x300e: case 0x3010: case 0x3008:
+	case 0x300a: case 0x3014: case 0xff3b: case 0xff5b:
+		return (1);
+	}
+	return (0);
+}
+
+/*
+ * The wide character at column x on row py may have been moved there with the
+ * next one because a line must not break between them (kinsoku): it opens a
+ * bracket, or the next character must not start a line.
+ */
+static int
+window_copy_unicode_kinsoku(struct grid *gd, u_int x, u_int py)
+{
+	u_int	w;
+	int	a, b;
+
+	if (!window_copy_unicode_cell_cp(gd, x, py, &a, &w))
+		return (0);
+	return (window_copy_unicode_no_break_after(a) ||
+	    (window_copy_unicode_cell_cp(gd, x + w, py, &b, NULL) &&
+	    window_copy_unicode_no_break_before(b)));
+}
+
+/*
+ * Two lines of a program's output start alike: the same three characters at
+ * column x1 on row y1 and at x2 on row y2 (versions, times, paths), the third
+ * of which may be a space, where any digit matches any other unless all three
+ * are digits ("%0 " and "%5 ").
+ */
+static int
+window_copy_unicode_same_start(struct grid *gd, u_int x1, u_int y1, u_int x2,
+    u_int y2)
+{
+	u_int	k, w1, w2, digits = 0;
+	int	c1, c2;
+
+	for (k = 0; k < 3; k++) {
+		if (!window_copy_unicode_cell_cp(gd, x1, y1, &c1, &w1) ||
+		    !window_copy_unicode_cell_cp(gd, x2, y2, &c2, &w2) ||
+		    (c1 == ' ' && k < 2))
+			return (0);
+		if (c1 >= '0' && c1 <= '9' && c2 >= '0' && c2 <= '9')
+			digits++;
+		else if (c1 != c2)
+			return (0);
+		x1 += w1;
+		x2 += w2;
+	}
+	return (digits < 3);
+}
+
+/*
+ * The first row of the line of tool output which Claude Code cut at width
+ * columns and drew down to hard row py: the rows above which fill the width.
+ */
+static u_int
+window_copy_unicode_cut_start(struct window_mode_entry *wme, u_int py,
+    u_int width)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 k, ind, ts;
+
+	for (k = 0; k < 16 && py > 0; k++) {
+		if (window_copy_unicode_lead(wme, py, &ind, &ts) ==
+		    WINDOW_COPY_UNICODE_LEAD_TOOL ||
+		    window_copy_unicode_logical_width(gd, py - 1) != width)
+			break;
+		py = window_copy_unicode_line_start(gd, py - 1);
+	}
+	return (py);
+}
+
+/*
+ * Walk up from hard row py to the row whose text a continuation indented to
+ * column x is aligned with: a lead whose text starts at x, text from x after
+ * two spaces (a table cell, a term and its text), or the first of the rows
+ * above indented to x.  A row starting at x with what looks like a marker
+ * ("&& make", "| head") ends the walk only if the rows above it do not lead to
+ * such a row.  *top, *lead, *ind and *ts describe that row.
+ */
+static int
+window_copy_unicode_align(struct window_mode_entry *wme, u_int py, u_int x,
+    u_int *top, enum window_copy_unicode_lead *lead, u_int *ind, u_int *ts)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y = py, k, mtop = 0, mts = 0;
+	int				 marked = 0;
+
+	for (k = 0; k < 32; k++) {
+		*top = window_copy_unicode_line_start(gd, y);
+		*lead = window_copy_unicode_lead(wme, *top, ind, ts);
+		if (*lead == WINDOW_COPY_UNICODE_LEAD_FRAME ||
+		    *lead == WINDOW_COPY_UNICODE_LEAD_BLANK)
+			break;
+		if (*lead != WINDOW_COPY_UNICODE_LEAD_PLAIN && *ts == x)
+			return (1);
+		if (*ind != x) {
+			/*
+			 * A table cell or a term and its text: the row has
+			 * text from x after two spaces.
+			 */
+			if (*ind + 3 <= x && x < grid_line_length(gd, *top) &&
+			    window_copy_unicode_classify(wme, x - 2, *top) ==
+			    WINDOW_COPY_UNICODE_SPACE &&
+			    window_copy_unicode_classify(wme, x - 1, *top) ==
+			    WINDOW_COPY_UNICODE_SPACE &&
+			    window_copy_unicode_classify(wme, x, *top) !=
+			    WINDOW_COPY_UNICODE_SPACE) {
+				*lead = WINDOW_COPY_UNICODE_LEAD_PLAIN;
+				*ind = *ts = x;
+				return (1);
+			}
+			break;
+		}
+		*lead = WINDOW_COPY_UNICODE_LEAD_PLAIN;
+		if (*ts != *ind && !marked) {
+			marked = 1;
+			mtop = *top;
+			mts = *ts;
+		}
+		if (*top == 0 || grid_line_length(gd, *top - 1) == 0)
+			return (1);
+		y = *top - 1;
+	}
+	if (k == 32)
+		return (1);
+	if (!marked)
+		return (0);
+	*top = mtop;
+	*lead = WINDOW_COPY_UNICODE_LEAD_PLAIN;
+	*ind = x;
+	*ts = mts;
+	return (1);
+}
+
+/*
+ * Whether a word longer than a row, filling the logical line starting on row
+ * py in the tool header starting on row top and ending tail columns into the
+ * next row, could have been moved to that line: Claude Code starts such a word
+ * after the text of the row above unless a new row saves a break, that is
+ * unless its tail would not fit in the rest of the row above (which must not
+ * end a line of the command).
+ */
+static int
+window_copy_unicode_moved(struct window_mode_entry *wme, u_int py, u_int top,
+    u_int width, u_int tail)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 u;
+
+	if (py <= top || window_copy_unicode_line_start(gd, py - 1) < top ||
+	    window_copy_unicode_heredoc(gd, py - 1, grid_line_length(gd, py - 1)))
+		return (1);
+	u = window_copy_unicode_logical_width(gd, py - 1);
+	return (u + 1 >= width || tail > width - u - 1);
+}
+
+/*
+ * Whether the logical line ending on hard row py, whose last row is len cells
+ * long, ends in a shell here-document operator ("<<'EOF'"): the document
+ * starts on the next line.
+ */
+static int
+window_copy_unicode_heredoc(struct grid *gd, u_int py, u_int len)
+{
+	char	buf[40];
+	u_int	n = 0, i = 0, k, px;
+	int	c, q = 0;
+
+	if (len == 0)
+		return (0);
+	px = len - 1;
+	while (n < sizeof buf &&
+	    (c = window_copy_unicode_ascii(gd, px, py)) != -1) {
+		buf[n++] = c;
+		if (!window_copy_unicode_previous(gd, &px, &py))
+			break;
+	}
+	if (i < n && (buf[i] == '\'' || buf[i] == '"'))
+		q = buf[i++];
+	k = i;
+	while (i < n && (buf[i] == '_' || isalnum((u_char)buf[i])))
+		i++;
+	if (i == k)
+		return (0);
+	if (q != 0) {
+		if (i == n || buf[i] != q)
+			return (0);
+		i++;
+	}
+	if (i < n && buf[i] == ' ')
+		i++;
+	if (i < n && buf[i] == '-')
+		i++;
+	return (i + 2 <= n && buf[i] == '<' && buf[i + 1] == '<' &&
+	    (i + 2 == n || buf[i + 2] != '<'));
+}
+
+/* Curly quotes, which East Asian text sets as wide punctuation. */
+static int
+window_copy_unicode_curly(int cp)
+{
+	return (cp == 0x2018 || cp == 0x2019 || cp == 0x201c || cp == 0x201d);
+}
+
+/*
+ * Whether the logical line starting on row py, in text Claude Code wrapped from
+ * row top on (a tool header "● Bash(" or a message), began with the space after
+ * a word which ended the full row above: Claude Code carries that space over
+ * and leaves it out, so the row holds a column less.
+ */
+static int
+window_copy_unicode_carried(struct window_mode_entry *wme, u_int py, u_int top,
+    u_int width)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 len, x, y;
+
+	if (py <= top || window_copy_unicode_line_start(gd, py - 1) < top ||
+	    window_copy_unicode_logical_width(gd, py - 1) < width)
+		return (0);
+	y = window_copy_unicode_content_row(gd, py - 1);
+	len = grid_line_length(gd, y);
+	x = window_copy_unicode_indent(wme, py);
+	if (len == 0 || x >= width)
+		return (0);
+	return (window_copy_unicode_word_width(wme, len - 1, y, 0, width) +
+	    window_copy_unicode_word_width(wme, x, py, 1, width) <= width - x);
+}
+
+/*
+ * Whether row py of Claude Code's tool output shows a tab: it expands a tab to
+ * the next multiple of eight columns of the text, which starts in column 5,
+ * leaving two or more spaces which end there.
+ */
+static int
+window_copy_unicode_tabbed(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 px, len, run = 0;
+
+	len = grid_line_length(gd, py);
+	for (px = 5; px < len; px++) {
+		if (window_copy_unicode_classify(wme, px, py) ==
+		    WINDOW_COPY_UNICODE_SPACE)
+			run++;
+		else if (run >= 2 && (px - 5) % 8 == 0)
+			return (1);
+		else
+			run = 0;
+	}
+	return (0);
+}
+
+/*
+ * Whether a row of a command's output u columns wide, which ends hard row py
+ * and which the output cut tool columns wide, stopped in the spaces of a tab:
+ * the next row goes on in column x at the tab stop, and the row shows tabs.
+ */
+static int
+window_copy_unicode_tab_gap(struct window_mode_entry *wme, u_int py, u_int u,
+    u_int x, u_int tool)
+{
+	if (u < 5 || x < 5 || u >= tool ||
+	    5 + ((u - 5) / 8 + 1) * 8 != tool + (x - 5))
+		return (0);
+	return (window_copy_unicode_tabbed(wme, py));
+}
+
+/*
+ * Whether what a command printed below a Claude Code Bash call within 40 rows
+ * of hard row py was cut as if tool were a column wider: a logical line of it
+ * is that wide, cut inside a word (the next row goes on with a letter or digit
+ * in column 5), and none is wider.
+ */
+static int
+window_copy_unicode_tool_wider(struct window_mode_entry *wme, u_int py,
+    u_int tool)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y, w, hi, total = gd->hsize + gd->sy;
+	int				 found = 0;
+
+	hi = (py + 40 < total) ? py + 40 : total - 1;
+	for (y = (py > 40) ? py - 40 : 0; y < hi; y++) {
+		if (window_copy_unicode_is_wrapped(gd, y) ||
+		    (w = window_copy_unicode_logical_width(gd, y)) <= tool ||
+		    window_copy_unicode_in_tool(wme, y) != 0x23bf ||
+		    !window_copy_unicode_stdout(wme, y))
+			continue;
+		if (w > tool + 1)
+			return (0);
+		if (isalnum(window_copy_unicode_ascii(gd,
+		    grid_line_length(gd, y) - 1, y)) &&
+		    window_copy_unicode_indent(wme, y + 1) == 5 &&
+		    isalnum(window_copy_unicode_ascii(gd, 5, y + 1)))
+			found = 1;
+	}
+	return (found);
+}
+
+/*
+ * Whether a row of a preview of a command's output u columns wide, which ends
+ * hard row py, was wrapped at a word because its line has tabs: Claude Code
+ * cuts such a line counting a tab as nothing, then expands the tabs of each
+ * part to every eighth column and wraps a part which became wider than width
+ * at words.  The first word of the next row would not have fitted after the
+ * row, and the row, or a row above which it continues the same way, shows a
+ * tab.
+ */
+static int
+window_copy_unicode_tab_wrap(struct window_mode_entry *wme, u_int py, u_int u,
+    u_int width)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 k, ind, ts;
+
+	if (u + 1 + window_copy_unicode_word_width(wme, 5, py + 1, 1,
+	    width) <= width)
+		return (0);
+	for (k = 0; k < 4; k++) {
+		if (window_copy_unicode_tabbed(wme, py))
+			return (1);
+		if (window_copy_unicode_lead(wme, py, &ind, &ts) ==
+		    WINDOW_COPY_UNICODE_LEAD_TOOL || py == 0 ||
+		    window_copy_unicode_indent(wme, py) != 5 ||
+		    window_copy_unicode_is_wrapped(gd, py - 1))
+			return (0);
+		u = window_copy_unicode_logical_width(gd, py - 1);
+		if (u >= width || u + 1 + window_copy_unicode_word_width(wme, 5,
+		    py, 1, width) <= width)
+			return (0);
+		py--;
+	}
+	return (0);
+}
+
+/*
+ * Whether a row of the text Claude Code writes below ⎿ itself, u columns wide,
+ * joins the next, which starts with a word word columns wide in column x, if
+ * it was drawn tool columns wide (edge is the widest row nearby, head the
+ * width of the last word of the row): a full row joins as it is when a word
+ * longer than a row was cut, or the space before the next word was carried
+ * over; otherwise the text was wrapped at words, so a row which the next word
+ * would not have fitted on joins with a space.
+ */
+static int
+window_copy_unicode_tool_link(u_int u, u_int x, u_int tool, u_int edge,
+    u_int head, u_int word, u_int bw, int *space)
+{
+	if (u >= tool || (u + 1 == tool && bw == 2) ||
+	    (u >= edge && head + word > tool - 5)) {
+		*space = !(x == 6 || head + word > tool - 5);
+		return (1);
+	}
+	if (x != 5 || u + 1 + word <= tool)
+		return (0);
+	*space = 1;
+	return (1);
+}
+
+/*
+ * Whether hard row py, of what a command printed below a Claude Code Bash call
+ * cut at column tool, ends a part of a line which took a wide character over
+ * the edge.  Claude Code cuts a part off once it is tool less five columns wide
+ * or wider, so a wide character which starts in the last column stays in its
+ * part, which is then a column wider than a row and is wrapped like text: at
+ * its last space (1: the row above, a space and this row, which ends with the
+ * wide character, are that wide), or before the wide character when the part
+ * has no space (2: the character fills this row alone, below a row a column
+ * short).
+ */
+static int
+window_copy_unicode_straddle(struct window_mode_entry *wme, u_int py,
+    u_int tool)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 u, up, ind, ts, aw;
+	int				 cp;
+
+	if (py == 0 || py >= gd->hsize + gd->sy ||
+	    window_copy_unicode_is_wrapped(gd, py - 1) ||
+	    window_copy_unicode_is_wrapped(gd, py) ||
+	    window_copy_unicode_indent(wme, py) != 5 ||
+	    !window_copy_unicode_cell_cp(gd, grid_line_length(gd, py) - 1, py,
+	    &cp, &aw) || aw != 2)
+		return (0);
+	if (window_copy_unicode_lead(wme, py - 1, &ind, &ts) ==
+	    WINDOW_COPY_UNICODE_LEAD_TOOL) {
+		if (ts < 5 || !window_copy_unicode_cell_cp(gd, ind, py - 1, &cp,
+		    NULL) || cp != 0x23bf)
+			return (0);
+	} else if (ind < 5)
+		return (0);
+	u = window_copy_unicode_logical_width(gd, py);
+	up = window_copy_unicode_logical_width(gd, py - 1);
+	if (up + u == tool + 5)
+		return (1);
+	if (u == 7 && up + 1 == tool)
+		return (2);
+	return (0);
+}
+
+/*
+ * Whether the line of tool output starting on hard row y and row ny, indented
+ * to column x, are numbered lines (grep -n, also over several files) which stay
+ * apart: unless the number goes down.
+ */
+static int
+window_copy_unicode_kept_apart(struct window_mode_entry *wme, u_int y, u_int x,
+    u_int ny)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 ind, ts, tx;
+
+	if (x != 5 && x != 6)
+		return (0);
+	tx = (window_copy_unicode_lead(wme, y, &ind, &ts) ==
+	    WINDOW_COPY_UNICODE_LEAD_TOOL) ? ts : ind;
+	return (window_copy_unicode_numbered_after(gd, tx, y, x, ny) ||
+	    (window_copy_unicode_grep_named(gd, tx, y) &&
+	    window_copy_unicode_grep_named(gd, x, ny)));
+}
+
+/*
+ * Whether text Claude Code wrote itself within 40 rows of hard row py was
+ * wrapped narrower than the pane: the first row of a message ("● ") goes on
+ * two columns in on the next row, not as a list item, with a word which would
+ * have fitted after it.  That text, and output near it, was drawn before the
+ * pane was widened.
+ */
+static int
+window_copy_unicode_narrower(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 y, hi, ind, ts, w;
+	u_int				 total = gd->hsize + gd->sy;
+	int				 cp;
+
+	hi = (py + 40 < total) ? py + 40 : total - 1;
+	for (y = (py > 40) ? py - 40 : 0; y < hi; y++) {
+		cp = window_copy_unicode_message(gd, y);
+		if ((cp != 0x25cf && cp != 0x23fa) ||
+		    window_copy_unicode_is_wrapped(gd, y) ||
+		    window_copy_unicode_lead(wme, y, &ind, &ts) !=
+		    WINDOW_COPY_UNICODE_LEAD_PROSE ||
+		    window_copy_unicode_indent(wme, y + 1) != 2 ||
+		    !window_copy_unicode_cell_cp(gd, 2, y + 1, &cp, &w) ||
+		    (w != 2 && !isalpha(cp)) ||
+		    window_copy_unicode_list_item(wme, 2, y + 1))
+			continue;
+		if (window_copy_unicode_logical_width(gd, y) + 1 +
+		    window_copy_unicode_word_width(wme, 2, y + 1, 1, gd->sx) <=
+		    gd->sx)
+			return (1);
+	}
+	return (0);
+}
+
+/*
+ * The column Claude Code cut what a command printed below ⎿ near hard row py
+ * at, five columns short of the width it drew it: the pane width, unless a
+ * line nearby is wider than the pane or text nearby was drawn narrower (then
+ * the widest row of output nearby, or of text less five columns), and a column
+ * more when output nearby was cut that wide (output drawn at the same time is
+ * cut at the same width, so the widest row here ended in a space the cut left
+ * out).  How wide rows of output are does not show it: a part of a line which
+ * took a wide character over the edge is wrapped short.
+ */
+static u_int
+window_copy_unicode_cut_width(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 width, tool;
+	int				 tight;
+
+	width = window_copy_unicode_prose_width(wme, py, &tool, &tight);
+	if (width > tool + 5)
+		tool = width - 5;
+	if (window_copy_unicode_tool_wider(wme, py, tool))
+		return (tool + 1);
+	if (tight != 2 && tool + 5 < gd->sx &&
+	    !window_copy_unicode_narrower(wme, py))
+		return (gd->sx - 5);
+	return (tool);
+}
+
+/*
+ * Whether a row of what a command printed below a Claude Code Bash call, u
+ * columns wide and ending hard row py, joins the next, which starts with a
+ * word word columns wide in column x, if the output was cut at column tool.
+ * Claude Code cuts a line inside words, so a part ends at the edge (a space
+ * there is not drawn: a row a column short goes on with a space, unless the
+ * next starts with one) or, when it took a wide character over the edge, is
+ * wrapped (see window_copy_unicode_straddle); any other row ends its line.
+ */
+static int
+window_copy_unicode_cut_link(struct window_mode_entry *wme, u_int py, u_int u,
+    u_int x, u_int tool, u_int word, int *space)
+{
+	int	n = window_copy_unicode_straddle(wme, py + 1, tool);
+
+	if (u >= tool || n == 2 || window_copy_unicode_straddle(wme, py, tool))
+		*space = 0;
+	else if ((u + 1 == tool && x == 5) || (n == 1 && u + 1 + word > tool))
+		*space = 1;
+	else
+		return (0);
+	return (1);
+}
+
+/*
+ * Whether hard row py is part of tool output (below ⎿) which Claude Code
+ * reports as an error ("⎿  Error: Exit code 1"), and wraps as its own text.
+ */
+static int
+window_copy_unicode_tool_error(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	enum window_copy_unicode_lead	 lead;
+	static const char		 error[] = "Error";
+	u_int				 k, i, y, ind, ts;
+	int				 cp;
+
+	y = window_copy_unicode_line_start(gd, py);
+	for (k = 0; k < 48; k++) {
+		lead = window_copy_unicode_lead(wme, y, &ind, &ts);
+		if (lead == WINDOW_COPY_UNICODE_LEAD_TOOL) {
+			if (!window_copy_unicode_cell_cp(gd, ind, y, &cp,
+			    NULL) || cp != 0x23bf)
+				return (0);
+			for (i = 0; error[i] != '\0'; i++) {
+				if (window_copy_unicode_ascii(gd, ts + i, y) !=
+				    error[i])
+					return (0);
+			}
+			return (1);
+		}
+		if (lead != WINDOW_COPY_UNICODE_LEAD_BLANK &&
+		    (lead == WINDOW_COPY_UNICODE_LEAD_FRAME || ind < 5))
+			return (0);
+		if (y == 0)
+			return (0);
+		y = window_copy_unicode_line_start(gd, y - 1);
+	}
+	return (0);
+}
+
+/*
+ * Whether hard row py is part of what a command printed below a Claude Code
+ * Bash call ("● Bash(" above, then ⎿), which it cuts at its width inside
+ * words, rather than text of its own such as an error, which it wraps.
+ */
+static int
+window_copy_unicode_stdout(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	enum window_copy_unicode_lead	 lead;
+	static const char		 bash[] = "Bash(";
+	u_int				 k, i, y, ind, ts;
+	int				 cp;
+
+	if (window_copy_unicode_tool_error(wme, py))
+		return (0);
+	y = window_copy_unicode_line_start(gd, py);
+	for (k = 0; k < 48; k++) {
+		lead = window_copy_unicode_lead(wme, y, &ind, &ts);
+		if (lead == WINDOW_COPY_UNICODE_LEAD_HEADER) {
+			for (i = 0; bash[i] != '\0'; i++) {
+				if (window_copy_unicode_ascii(gd, 2 + i, y) !=
+				    bash[i])
+					return (0);
+			}
+			return (1);
+		}
+		if (lead == WINDOW_COPY_UNICODE_LEAD_TOOL) {
+			if (!window_copy_unicode_cell_cp(gd, ind, y, &cp, NULL) ||
+			    cp != 0x23bf)
+				return (0);
+		} else if (lead != WINDOW_COPY_UNICODE_LEAD_BLANK &&
+		    (lead == WINDOW_COPY_UNICODE_LEAD_FRAME || ind < 5))
+			return (0);
+		if (y == 0)
+			return (0);
+		y = window_copy_unicode_line_start(gd, y - 1);
+	}
+	return (0);
+}
+
+/*
+ * If hard row py is part of Claude Code's notice "Shell cwd was reset to /dir"
+ * (its first row below ⎿, the rest in column 5), the row below its first; 0
+ * otherwise.
+ */
+static u_int
+window_copy_unicode_cwd_notice(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	static const char		 text[] = "Shell cwd was reset to";
+	u_int				 k, i, y, ind, ts;
+	int				 cp;
+
+	y = window_copy_unicode_line_start(gd, py);
+	for (k = 0; k < 4; k++) {
+		if (window_copy_unicode_lead(wme, y, &ind, &ts) ==
+		    WINDOW_COPY_UNICODE_LEAD_TOOL) {
+			if (!window_copy_unicode_cell_cp(gd, ind, y, &cp, NULL) ||
+			    cp != 0x23bf || ts != 5)
+				return (0);
+			for (i = 0; text[i] != '\0'; i++) {
+				if (window_copy_unicode_ascii(gd, ts + i, y) !=
+				    text[i])
+					return (0);
+			}
+			return (y + 1);
+		}
+		if (y == 0 || window_copy_unicode_indent(wme, y) != 5)
+			return (0);
+		y = window_copy_unicode_line_start(gd, y - 1);
+	}
+	return (0);
+}
+
+/*
+ * Whether hard row py is part of a preview of tool output which Claude Code
+ * cut short: "… +12 lines (ctrl+o to expand)" follows in column 5 within a few
+ * lines, and the rows up to it are blank or indented that far.
+ */
+static int
+window_copy_unicode_preview(struct window_mode_entry *wme, u_int py)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	u_int				 k, total = gd->hsize + gd->sy;
+	int				 cp;
+
+	for (k = 0; k < 8 && py < total; k++) {
+		if (window_copy_unicode_line_length(gd, py) != 0 &&
+		    window_copy_unicode_indent(wme, py) < 5)
+			return (0);
+		if (window_copy_unicode_cell_cp(gd, 5, py, &cp, NULL) &&
+		    cp == 0x2026 && window_copy_unicode_ascii(gd, 6, py) == ' ' &&
+		    window_copy_unicode_ascii(gd, 7, py) == '+')
+			return (1);
+		while (py < total && window_copy_unicode_is_wrapped(gd, py))
+			py++;
+		py++;
+	}
+	return (0);
+}
+
+/*
+ * Determine whether row py + 1 continues the line that ends on hard row py,
+ * because a program wrapped it there.
+ *
+ * A diff or numbered listing is cut inside words at its own width.  Claude
+ * Code cuts what a command printed (below ⎿, text from column 5) at its width
+ * less five columns inside any word, and wraps a part which took a wide
+ * character over the edge at words; text it writes there itself (an error)
+ * it wraps at words, cutting only words longer than a row.  Other text must
+ * be indented to the paragraph's text (after a
+ * "•", "1." or "● Bash(" lead, or as deep as the rows above it), must not
+ * start a list item, and its first word must not have fitted on row py: the
+ * logical width of row py, a space and that word exceed the width nearby text
+ * was wrapped at.  Codex breaks lines at UAX #14 opportunities, so for its
+ * messages the word is only the first unbreakable segment, except that it
+ * moves a run of wide characters after a space to the next row as a whole; it
+ * wraps its tool output (below └) like its text.  Lines of tool output which
+ * are numbered (grep -n) or start alike stay apart, and so do tables (│) and
+ * trees (├).
+ *
+ * *ci is set to the column the continuation is copied from, *space to whether
+ * the wrap took a space: between wide characters if the next one would have
+ * fitted (unless the two that follow must not be split), one between a wide
+ * and a narrow one (a curly quote touching a wide character counts as wide),
+ * one between narrow ones unless the row ends in a hyphen or slash after a
+ * letter or digit, or a word longer than a row was split at the full width
+ * (in text Claude Code wrapped also a column short of it, on a row after one
+ * which a word filled exactly).
+ */
+static int
+window_copy_unicode_prose_link(struct window_mode_entry *wme, u_int py,
+    u_int *ci, int *space)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	enum window_copy_unicode_lead	 lead;
+	u_int				 ny = py + 1, x, ys, tx, top, len, ind, ts;
+	u_int				 s, u, width, tool, word, head, aw, bw;
+	int				 a, b, mark, codex, carry, tight;
+	int				 sp, claude = 0, preview = 0;
+
+	if (ny >= gd->hsize + gd->sy || window_copy_unicode_is_wrapped(gd, py))
+		return (0);
+	py = window_copy_unicode_content_row(gd, py);
+	len = grid_line_length(gd, py);
+	x = window_copy_unicode_indent(wme, ny);
+	if (len == 0 || x == 0 || x >= window_copy_unicode_line_length(gd, ny) ||
+	    window_copy_unicode_heredoc(gd, py, len))
+		return (0);
+	if (!window_copy_unicode_cell_cp(gd, x, ny, &b, &bw) ||
+	    window_copy_unicode_tool_mark(b))
+		return (0);
+	/* Claude Code and Codex mark truncated output with "… +14 lines". */
+	if (b == 0x2026 && window_copy_unicode_ascii(gd, x + bw + 1, ny) == '+')
+		return (0);
+
+	/*
+	 * A diff, a numbered listing and a preview of tool output cut short
+	 * are cut at their width, inside words: join a full row as it is (also
+	 * when the continuation starts with the space the cut fell before),
+	 * and one a column short with the space the cut fell after, unless a
+	 * wide character did not fit or the preview's two lines start alike.
+	 * A preview is cut like other command output (unless it is an error,
+	 * which is wrapped like text); a line of it with tabs may also have
+	 * been wrapped at words.  Codex draws a sign column between the number
+	 * and the text of a diff line, where Claude Code's previews (below ⎿)
+	 * indent a continuation one column deeper when it starts with the
+	 * space the cut fell before.
+	 */
+	width = 0;
+	ys = window_copy_unicode_line_start(gd, py);
+	mark = window_copy_unicode_in_tool(wme, ys);
+	if (mark == 0x23bf) {
+		lead = window_copy_unicode_lead(wme, ys, &ind, &ts);
+		tx = (lead == WINDOW_COPY_UNICODE_LEAD_TOOL) ? ts : ind;
+		if (window_copy_unicode_kept_apart(wme, ys, x, ny))
+			return (0);
+	}
+	if (window_copy_unicode_diff_continued(wme, py, x, &s)) {
+		width = window_copy_unicode_diff_width(wme, s, ny);
+		if (width == 0)
+			return (0);
+		/*
+		 * Claude Code cuts a diff below ⎿ seven columns short of the
+		 * width it drew it, as wide as the pane unless text nearby was
+		 * drawn narrower.
+		 */
+		if (mark == 0x23bf && width + 7 < gd->sx &&
+		    !window_copy_unicode_narrower(wme, py))
+			width = gd->sx - 7;
+	} else if (window_copy_unicode_listing_more(wme, x, ny)) {
+		s = x - 1;
+		width = window_copy_unicode_listing_width(wme, x, ny);
+	} else if (x > 2 && window_copy_unicode_listing_more(wme, x - 1, ny)) {
+		s = (window_copy_unicode_in_tool(wme, ys) == 0x23bf) ? x - 2 :
+		    x - 1;
+		width = window_copy_unicode_listing_width(wme, x - 1, ny);
+	} else if (mark == 0x23bf && (x == 5 || x == 6) &&
+	    window_copy_unicode_preview(wme, ny) &&
+	    !window_copy_unicode_tool_error(wme, ys)) {
+		preview = 1;
+		s = 4;
+		width = window_copy_unicode_cut_width(wme, py);
+	}
+	if (width != 0) {
+		u = window_copy_unicode_logical_width(gd, py);
+		if (!window_copy_unicode_cell_cp(gd, s + 1, ny, &b, &bw))
+			return (0);
+		if (preview) {
+			/*
+			 * A full row goes on unless the next starts like the
+			 * line it ends (which filled the rows exactly), a
+			 * shorter one at a tab or as output is cut, unless the
+			 * lines start alike or are numbered.
+			 */
+			top = window_copy_unicode_cut_start(wme, ys, width);
+			if (u >= width) {
+				if (window_copy_unicode_same_start(gd, 5, top,
+				    x, ny))
+					return (0);
+			} else if (b == ' ' ||
+			    window_copy_unicode_same_start(gd, tx, ys, x, ny))
+				return (0);
+			else if (window_copy_unicode_tab_gap(wme, py, u, x,
+			    width)) {
+				*space = 1;
+				*ci = x;
+				return (1);
+			} else if (x == 5 &&
+			    window_copy_unicode_tab_wrap(wme, py, u, width)) {
+				*space = 1;
+				*ci = 5;
+				return (1);
+			} else if (window_copy_unicode_kept_apart(wme, top, x,
+			    ny))
+				return (0);
+			word = window_copy_unicode_word_width(wme, x, ny, 1,
+			    width);
+			if (!window_copy_unicode_cut_link(wme, py, u, x, width,
+			    word, space))
+				return (0);
+			*ci = 5;
+			return (1);
+		}
+		if (u == width)
+			*space = 0;
+		else if (b == ' ')
+			return (0);
+		else if (u + 1 == width)
+			*space = (bw != 2);
+		else if (u + 2 == width && bw == 2)
+			*space = 1;
+		else
+			return (0);
+		*ci = s + 1;
+		return (1);
+	}
+	/*
+	 * Below ⎿ Claude Code cuts command output at its width less five
+	 * columns, inside words (see window_copy_unicode_cut_width and
+	 * window_copy_unicode_cut_link), but wraps the text it writes itself
+	 * (notes, errors, answers) at words, cutting only words longer than a
+	 * row.  The width of such text is that of the widest row nearby (a
+	 * column more when output a little further away was cut that wide), or
+	 * of the text nearby less five; commands it shows below ⎿ ("$ ls") do
+	 * not count.  It cuts a line counting a tab as nothing, then expands
+	 * tabs to every eighth column and wraps a part which became too wide
+	 * at words: a tab at the cut leaves its space.
+	 */
+	if (mark == 0x23bf && x >= 5 && x < 5 + 8) {
+		u = window_copy_unicode_logical_width(gd, py);
+		if (x == 5 && (top = window_copy_unicode_cwd_notice(wme,
+		    py)) != 0) {
+			/* Its directory is cut wherever the row ends. */
+			*space = (top - 1 == ys && u == 5 + 22);
+			*ci = 5;
+			return (1);
+		}
+		if (window_copy_unicode_list_item(wme, x, ny) ||
+		    window_copy_unicode_same_start(gd, tx, ys, x, ny))
+			return (0);
+		if (window_copy_unicode_stdout(wme, ys)) {
+			tool = window_copy_unicode_cut_width(wme, py);
+			if (window_copy_unicode_tab_gap(wme, py, u, x, tool)) {
+				*space = 1;
+				*ci = x;
+				return (1);
+			}
+			top = window_copy_unicode_cut_start(wme, ys, tool);
+			if (x > 6 || (u < tool &&
+			    window_copy_unicode_kept_apart(wme, top, x, ny)))
+				return (0);
+			s = (tool > gd->sx) ? tool : gd->sx;
+			word = window_copy_unicode_word_width(wme, x, ny, 1, s);
+			if (!window_copy_unicode_cut_link(wme, py, u, x, tool,
+			    word, space))
+				return (0);
+			*ci = 5;
+			return (1);
+		}
+		width = window_copy_unicode_prose_width(wme, py, &tool, &tight);
+		if (width > tool + 5)
+			tool = width - 5;
+		if (window_copy_unicode_tool_wider(wme, py, tool)) {
+			tool++;
+			tight = 1;
+		}
+		s = (tool > gd->sx) ? tool : gd->sx;
+		word = window_copy_unicode_word_width(wme, x, ny, 1, s);
+		head = window_copy_unicode_word_width(wme, len - 1, py, 0, s);
+		if (x > 6 || !window_copy_unicode_tool_link(u, x, tool, tool,
+		    head, word, bw, space))
+			return (0);
+		/*
+		 * Without a row known to reach the width, the text may also
+		 * have been drawn as wide as the pane: both must join alike.
+		 */
+		if (!tight && tool + 5 < gd->sx && (!window_copy_unicode_tool_link(
+		    u, x, gd->sx - 5, tool, head, word, bw, &sp) ||
+		    sp != *space))
+			return (0);
+		*ci = 5;
+		return (1);
+	} else {
+		/* Walk up to the row whose text the continuation is aligned with. */
+		if (!window_copy_unicode_align(wme, py, x, &top, &lead, &ind, &ts))
+			return (0);
+		mark = 0;
+		if (lead == WINDOW_COPY_UNICODE_LEAD_TOOL)
+			window_copy_unicode_cell_cp(gd, ind, top, &mark, NULL);
+		else
+			mark = window_copy_unicode_in_tool(wme, top);
+		if (mark != 0 && mark != 0x2514)
+			return (0);
+		if (lead != WINDOW_COPY_UNICODE_LEAD_HEADER &&
+		    window_copy_unicode_list_item(wme, x, ny))
+			return (0);
+		if (mark != 0) {
+			lead = window_copy_unicode_lead(wme, ys, &ind, &ts);
+			tx = (lead == WINDOW_COPY_UNICODE_LEAD_TOOL) ? ts : ind;
+			if ((window_copy_unicode_numbered(gd, tx, ys) &&
+			    window_copy_unicode_numbered(gd, x, ny)) ||
+			    window_copy_unicode_same_start(gd, tx, ys, x, ny))
+				return (0);
+		} else if (lead == WINDOW_COPY_UNICODE_LEAD_PLAIN &&
+		    window_copy_unicode_numbered(gd, ind, top) &&
+		    window_copy_unicode_numbered(gd, x, ny))
+			return (0);
+		u = window_copy_unicode_logical_width(gd, py);
+		width = window_copy_unicode_prose_width(wme, py, &tool, NULL);
+		if (tool > width)
+			width = tool;
+		codex = window_copy_unicode_renderer(wme, top);
+		claude = (codex == 0x25cf || codex == 0x23fa ||
+		    codex == 0x276f);
+		codex = (codex == 0x2022 || codex == 0x203a);
+	}
+
+	if (!window_copy_unicode_cell_cp(gd, len - 1, py, &a, &aw))
+		return (0);
+	word = window_copy_unicode_word_width(wme, x, ny, 1, width);
+	carry = ((lead == WINDOW_COPY_UNICODE_LEAD_HEADER || claude) &&
+	    window_copy_unicode_carried(wme, ys, top, width));
+	/*
+	 * Codex moves a run of wide characters after a space to the next row
+	 * as a whole when it does not fit.
+	 */
+	if (u + 1 + carry + ((codex && (aw == 2 || bw != 2)) ?
+	    window_copy_unicode_uri_segment(gd, x,
+	    window_copy_unicode_line_length(gd, ny), ny) : word) <= width)
+		return (0);
+
+	/*
+	 * Curly quotes are drawn a column wide but are part of a run of wide
+	 * characters they touch.
+	 */
+	if (aw == 1 && bw == 2 && window_copy_unicode_curly(a))
+		aw = 2;
+	else if (aw == 2 && bw == 1 && window_copy_unicode_curly(b))
+		bw = 2;
+	if (aw == 2 && bw == 2) {
+		*space = (u + 2 <= width &&
+		    !window_copy_unicode_kinsoku(gd, x, ny));
+	} else if (aw == 2 || bw == 2)
+		*space = 1;
+	else if ((a == '-' || a == '/') && len > 1 &&
+	    isalnum(window_copy_unicode_ascii(gd, len - 2, py)))
+		*space = 0;
+	else if ((u >= width || (u + 1 == width && carry)) &&
+	    (head = window_copy_unicode_word_width(wme, len - 1, py, 0,
+	    width)) + word > width - x &&
+	    (lead != WINDOW_COPY_UNICODE_LEAD_HEADER || word >= width - x ||
+	    head + window_copy_unicode_indent(wme, ys) != u ||
+	    window_copy_unicode_moved(wme, ys, top, width, word)))
+		*space = 0;
+	else
+		*space = 1;
+	*ci = x;
+	return (1);
+}
+
+/*
+ * Determine whether the last URI-safe run on row py continues as the first run
+ * on row py + 1.  *tail is set when row py + 1 holds more than that run, so a
+ * candidate must end there.
+ *
+ * A soft wrap continues the logical line: the run only has to touch both sides
+ * of it.  A hard boundary needs an indented continuation row and one of:
+ *  - a forced break: renderers such as Claude Code split a word longer than
+ *    the row at the full render width, ignoring separators, and continue the
+ *    text after the final fragment.  The upper row must be the longest row
+ *    nearby, end in the run, and the two fragments must together be longer
+ *    than a continuation row, as only such words are split;
+ *  - the conservative form: the upper run already contains '/' or ':' and the
+ *    continuation row carries only the run and a closing delimiter.
+ */
+static int
+window_copy_unicode_uri_link(struct window_mode_entry *wme, u_int py,
+	int *tail)
+{
+	struct window_copy_mode_data *data = wme->data;
+	struct grid *gd = data->backing->grid;
+	u_int sx, ex, nsx, nex, fsx, fex, x, len, nlen, width, gutter, cw;
+	u_int ny = py + 1;
+	int indent, marker, c, trailer = 0, wrapper = 0, more = 0, split;
+	int link, style;
+
+	if (tail != NULL)
+		*tail = 0;
+	if (ny >= gd->hsize + gd->sy)
+		return (0);
+	if (!window_copy_unicode_uri_token(wme, py, gd->sx, &sx, &ex, NULL) ||
+	    !window_copy_unicode_uri_token(wme, ny, 0, &nsx, &nex, &indent) ||
+	    ex <= sx || nex <= nsx)
+		return (0);
+	len = window_copy_unicode_line_length(gd, py);
+	nlen = window_copy_unicode_line_length(gd, ny);
+	for (x = nex; x < nlen; x++) {
+		if (window_copy_unicode_classify(wme, x, ny) !=
+		    WINDOW_COPY_UNICODE_SPACE) {
+			more = 1;
+			break;
+		}
+	}
+
+	if (window_copy_unicode_is_wrapped(gd, py)) {
+		if (ex != len || nsx != 0)
+			return (0);
+		if (tail != NULL)
+			*tail = more;
+		return (1);
+	}
+	/*
+	 * A diff line is cut at the width of the diff, wherever that falls, and
+	 * continues on a row which repeats its sign.  The cut fell inside the run
+	 * if the line above is as wide as the widest line of the diff around it,
+	 * or one column narrower because the next character is wide and did not
+	 * fit; narrower than that, the cut fell on a space between two runs.
+	 */
+	if (window_copy_unicode_diff_gutter(wme, ny, &gutter)) {
+		if (ex != len || nsx != gutter + 1)
+			return (0);
+		width = window_copy_unicode_logical_width(gd, py);
+		x = window_copy_unicode_diff_width(wme, gutter, ny);
+		if (width != x && (width + 1 != x ||
+		    !window_copy_unicode_cell_cp(gd, nsx, ny, &c, &cw) ||
+		    cw != 2))
+			return (0);
+		if (tail != NULL)
+			*tail = more;
+		return (1);
+	}
+	/*
+	 * Cells which carry different hyperlinks are parts of different words,
+	 * and so are runs each drawn in one style but not the same one when one
+	 * of them is set off from the text beside it (inline code and the prose
+	 * after it; a renderer may restyle a whole continuation row).  Runs which
+	 * carry the same link and continue its URI across the boundary are one
+	 * word, whatever the row widths.
+	 */
+	link = window_copy_unicode_link_cmp(wme, ex - 1, py, nsx, ny);
+	if (link < 0)
+		return (0);
+	if (link > 0 && ex == len &&
+	    window_copy_unicode_link_text(wme, sx, ex, py, nsx, nex, ny)) {
+		if (tail != NULL)
+			*tail = more;
+		return (1);
+	}
+	style = window_copy_unicode_style_cmp(gd, ex - 1, py, nsx, ny);
+	if (style < 0 && window_copy_unicode_uniform(gd, sx, ex, py) &&
+	    window_copy_unicode_uniform(gd, nsx, nex, ny) &&
+	    window_copy_unicode_span(gd, sx, ex, py, nsx, nex, ny))
+		return (0);
+	if (indent == 0)
+		return (0);
+
+	/*
+	 * A full or nearly full row may end in a word that the renderer split or
+	 * in a complete path followed by ordinary text on the next row; the row
+	 * widths alone cannot tell them apart.  A split word has a letter or a
+	 * number (a bar of punctuation has neither).  If the run fills its row
+	 * from the indent it is a middle fragment, and the continuation row
+	 * shares its indent; otherwise the run starts after other text, and it
+	 * must end in a character that no complete token ends in, or the
+	 * continuation must show that it goes on with a path, or both sides
+	 * must be drawn in the same style as a span set off from the text
+	 * around it (inline code).
+	 */
+	if (window_copy_unicode_uri_token(wme, py, 0, &fsx, &fex, NULL) &&
+	    fsx == sx && fex == ex)
+		split = (nsx == sx);
+	else
+		split = window_copy_unicode_uri_evidence(gd, nsx, nex, ny) ||
+		    window_copy_unicode_uri_open(gd, ex - 1, py) ||
+		    (style > 0 &&
+		    window_copy_unicode_span(gd, sx, ex, py, nsx, nex, ny));
+	split = split && window_copy_unicode_uri_word(gd, sx, ex, py);
+
+	width = window_copy_unicode_render_width(wme, py);
+	if (split && ex == len && len >= width && nsx < width &&
+	    (ex - sx) + (nex - nsx) > width - nsx) {
+		if (tail != NULL)
+			*tail = more;
+		return (1);
+	}
+
+	/*
+	 * A break at a line-break opportunity inside the token: renderers such
+	 * as Codex break after '-' or '/' or between wide (CJK) characters
+	 * without consuming a space, so the row is short by less than the next
+	 * unbreakable segment.  If that segment would have fitted, this is a
+	 * natural line end.  Text after the continuation needs a path marker in
+	 * the continuation, so prose following a path at a row end stays apart.
+	 */
+	if (split && ex == len && nsx < width &&
+	    window_copy_unicode_breaks_after(gd, ex - 1, py) &&
+	    len + window_copy_unicode_uri_segment(gd, nsx, nex, ny) > width &&
+	    (!more || window_copy_unicode_uri_path(gd, nsx, nex, ny))) {
+		if (tail != NULL)
+			*tail = more;
+		return (1);
+	}
+
+	/* A bare prefix must not be joined to an indented "/path" row. */
+	marker = 0;
+	for (x = sx; x < ex; x++) {
+		if (window_copy_unicode_uri_char(gd, x, py, &c) &&
+		    (c == '/' || c == ':')) {
+			marker = 1;
+			break;
+		}
+	}
+	if (!marker)
+		return (0);
+	for (x = nex; x < nlen; x++) {
+		if (window_copy_unicode_classify(wme, x, ny) ==
+		    WINDOW_COPY_UNICODE_SPACE)
+			continue;
+		if (!window_copy_unicode_uri_char(gd, x, ny, &c))
+			return (0);
+		if (!trailer) {
+			if (c == '"' || c == '\'' || c == ')' || c == ']' ||
+			    c == '}' || c == '>') {
+				trailer = 1;
+				wrapper = (c == '"' || c == '\'');
+				continue;
+			}
+			return (0);
+		}
+		/* A quoted citation suffix may carry key=value metadata; a bare
+		 * closing delimiter may not be followed by arbitrary text. */
+		if (!wrapper || !((c >= 'a' && c <= 'z') ||
+		    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		    c == '_' || c == '-' || c == '=' || c == ':' ||
+		    c == ',' || c == '"' || c == '\'' || c == '{' || c == '}'))
+			return (0);
+	}
+	if (tail != NULL)
+		*tail = trailer;
+	return (1);
+}
+
+/* Step to the previous leading cell, crossing only a soft-wrapped boundary. */
+static int
+window_copy_unicode_previous(struct grid *gd, u_int *px, u_int *py)
+{
+	struct grid_cell	gc;
+	u_int		len;
+
+	for (;;) {
+		if (*px > 0)
+			(*px)--;
+		else {
+			if (*py == 0 ||
+			    !window_copy_unicode_is_wrapped(gd, *py - 1))
+				return (0);
+			(*py)--;
+			len = window_copy_unicode_line_length(gd, *py);
+			if (len == 0)
+				continue;
+			*px = len - 1;
+		}
+
+		grid_get_cell(gd, *px, *py, &gc);
+		if (~gc.flags & GRID_FLAG_PADDING)
+			return (1);
+	}
+}
+
+/*
+ * Step to the next leading cell.  If there is no next cell, leave the
+ * coordinate at the current hard line's exclusive scan length.
+ */
+static int
+window_copy_unicode_next(struct grid *gd, u_int *px, u_int *py)
+{
+	struct grid_cell	gc;
+	u_int		len, last = gd->hsize + gd->sy - 1;
+
+	len = window_copy_unicode_line_length(gd, *py);
+	if (*px < len)
+		(*px)++;
+	for (;;) {
+		len = window_copy_unicode_line_length(gd, *py);
+		while (*px < len) {
+			grid_get_cell(gd, *px, *py, &gc);
+			if (~gc.flags & GRID_FLAG_PADDING)
+				return (1);
+			(*px)++;
+		}
+
+		if (*py >= last ||
+		    !window_copy_unicode_is_wrapped(gd, *py)) {
+			*px = len;
+			return (0);
+		}
+		(*py)++;
+		*px = 0;
+	}
+}
+
+/* Remove hard-line separators and continuation indentation from a URI. */
+static void
+window_copy_unicode_join_uri(char *buf, size_t *off)
+{
+	size_t			i, j;
+	utf8proc_int32_t	cp;
+	utf8proc_ssize_t	used;
+	utf8proc_category_t	category;
+
+	for (i = 0, j = 0; i < *off; ) {
+		if (buf[i] == '\n') {
+			i++;
+			for (;;) {
+				if (i < *off && (buf[i] == ' ' || buf[i] == '\t')) {
+					i++;
+					continue;
+				}
+				/* Remove all Unicode separator characters used as
+				 * visual continuation indentation. */
+				if (i >= *off)
+					break;
+				used = utf8proc_iterate(
+				    (const utf8proc_uint8_t *)buf + i,
+				    *off - i, &cp);
+				if (used <= 0)
+					break;
+				category = utf8proc_category(cp);
+				if (category != UTF8PROC_CATEGORY_ZS &&
+				    category != UTF8PROC_CATEGORY_ZL &&
+				    category != UTF8PROC_CATEGORY_ZP)
+					break;
+				i += used;
+				continue;
+			}
+			continue;
+		}
+		buf[j++] = buf[i++];
+	}
+	*off = j;
 }
 
 static u_int
@@ -7044,6 +10282,8 @@ window_copy_rectangle_set(struct window_mode_entry *wme, int rectflag)
 	struct window_copy_mode_data	*data = wme->data;
 	u_int				 px, py;
 
+	data->selection_uses_cellused = 0;
+	data->selection_uses_uri = 0;
 	data->rectflag = rectflag;
 
 	py = screen_hsize(data->backing) + data->cy - data->oy;

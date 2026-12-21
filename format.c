@@ -2503,6 +2503,28 @@ format_cb_pane_key_mode(struct format_tree *ft)
 	return (NULL);
 }
 
+/* Callback for pane_program_key_mode. */
+static void *
+format_cb_pane_program_key_mode(struct format_tree *ft)
+{
+	/*
+	 * The mode the program asked for, on the pane's own screen:
+	 * pane_key_mode reports the screen shown, which is the mode's while
+	 * the pane is in one (copy mode).
+	 */
+	if (ft->wp != NULL) {
+		switch (ft->wp->base.mode & EXTENDED_KEY_MODES) {
+		case MODE_KEYS_EXTENDED:
+			return (xstrdup("Ext 1"));
+		case MODE_KEYS_EXTENDED_2:
+			return (xstrdup("Ext 2"));
+		default:
+			return (xstrdup("VT10x"));
+		}
+	}
+	return (NULL);
+}
+
 /* Callback for pane_last. */
 static void *
 format_cb_pane_last(struct format_tree *ft)
@@ -3944,6 +3966,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "pane_private_modes", FORMAT_TABLE_STRING,
 	  format_cb_pane_private_modes
+	},
+	{ "pane_program_key_mode", FORMAT_TABLE_STRING,
+	  format_cb_pane_program_key_mode
 	},
 	{ "pane_right", FORMAT_TABLE_STRING,
 	  format_cb_pane_right
