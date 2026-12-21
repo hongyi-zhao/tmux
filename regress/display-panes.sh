@@ -231,6 +231,11 @@ sp0=$($TMUX display-message -p -t m:src.0 '#{pane_id}')
 sp1=$($TMUX display-message -p -t m:src.1 '#{pane_id}')
 $TMUX respawn-pane -k -t "$sp0" 'printf "SOURCE-PANE\n"; exec cat' ||
 	fail "write source marker failed"
+# A detached window may still be starting its shell. The preview samples
+# this pane on entry, so wait for the source before checking the preview.
+. ./regress-common.inc
+wait_for_text SOURCE-PANE $TMUX capture-pane -p -t "$sp0" ||
+	fail "source marker did not reach the detached pane"
 $TMUX set -g display-panes-format '' || fail "clear source display format failed"
 $TMUX set -w -t m:src display-panes-format 'SOURCE-ONLY' ||
 	fail "set source window display format failed"
