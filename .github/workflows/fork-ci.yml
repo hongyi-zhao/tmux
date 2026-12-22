@@ -1,0 +1,31 @@
+name: Fork CI
+# The installer stages one immutable candidate. Promotion reuses this exact run.
+on:
+  push:
+    branches: ['ci/*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'hongyi-zhao/tmux' && !github.event.deleted && github.ref_name == format('ci/{0}', github.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with Unicode and utmp support
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libevent-dev libncurses-dev libutf8proc-dev libutempter-dev bison automake
+          ./autogen.sh
+          ./configure --enable-utempter --enable-utf8proc
+          make -j2
+      - name: Test selection and pane previews with private sockets
+        working-directory: regress
+        run: |
+          export TEST_TMUX="$GITHUB_WORKSPACE/tmux" LC_ALL=C.UTF-8
+          sh copy-mode-unicode.sh
+          sh display-panes.sh
